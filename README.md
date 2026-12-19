@@ -1,10 +1,10 @@
-# 万和热水器 · Home Assistant 自定义集成
+# 万和 (Vanward) · Home Assistant 自定义集成
 
 用万和智能 App 的**手机号和密码**登录，账号下的设备（热水器、油烟机、灶具、净水器……）会全部列出来，手动选一台，再选**云端控制**或**本地控制**，就能在 Home Assistant 里用实体操作和查看。
 
 不需要抓包、不需要自己算 `messageId` / `timestamp` / `signature`，也不需要手填 `USER_ID` / `DEVICE_ID` / `NAMESPACE`。
 
-- 版本：v1.3.1
+- 版本：v1.3.2
 - 适用：能连「万和智能」App 的万和物联网设备
   - 热水器：完整功能（开关 / 调温 / 卫浴模式 / 巡航 / 能耗 / 本地 UDP 直连）
   - 其它设备：云端状态展示（开关控制暂未适配，型号不同状态数组含义不同）
@@ -40,7 +40,7 @@
 ### 方式一：HACS
 
 1. HACS → 集成 → 右上角 ⋮ → **自定义存储库**
-2. 仓库地址填 `https://github.com/hunl1986/vanward_water_heater`，类别选 **Integration**
+2. 仓库地址填 `https://github.com/hunl1986/vanward`，类别选 **Integration**
 3. 搜索「万和热水器」→ 下载 → **重启 Home Assistant**
 
 ### 方式二：手动
