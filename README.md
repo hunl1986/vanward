@@ -4,7 +4,7 @@
 
 不需要抓包、不需要自己算 `messageId` / `timestamp` / `signature`，也不需要手填 `USER_ID` / `DEVICE_ID` / `NAMESPACE`。
 
-- 版本：v1.2.1
+- 版本：v1.2.2
 - 适用：能连「万和智能」App 的万和物联网设备
   - 热水器：完整功能（开关 / 调温 / 卫浴模式 / 巡航 / 能耗 / 本地 UDP 直连）
   - 其它设备：云端状态展示（开关控制暂未适配，型号不同状态数组含义不同）
@@ -141,16 +141,23 @@
 
 > **升级提醒**：v1.2.0 起主题带尾号，旧版固定主题（`homeassistant/climate/wanghe/set` 等）已停用。集成首次启动会自动清空旧主题的 retained 发现配置，旧实体消失属于正常；如果你有自动化直接读旧主题，请改到上表的新主题。
 
-配置了 MQTT 后，热水器设备页会多一个诊断实体 **「MQTT 主题」**，状态是 broker 地址（`host:端口`），属性里直接列出这台设备的完整主题配置：
+配置了 MQTT 后，热水器设备页会多一个诊断实体 **「MQTT 主题」**，状态是 broker 地址（`host:端口`）。点开属性，`主题清单` 会按「中文名：完整主题」逐行列出这台设备的全部主题，例如：
+
+```text
+实时产水（状态）：homeassistant/sensor/wanghe_sensor_sscs_826e72/state
+实时产水（发现）：homeassistant/sensor/wanghe_sensor_sscs_826e72/config
+```
 
 | 属性 | 内容 |
 |------|------|
+| `主题清单` | 全部主题的中文逐行清单：命令、回显、9 个传感器的状态与发现主题、温控面板发现主题 |
 | `broker` | MQTT 服务器地址 |
 | `topic_suffix` | 本设备主题尾号（`DeviceId` 末 6 位） |
 | `temperature_command_topic` / `temperature_state_topic` | 目标温度命令 / 回显主题 |
 | `mode_command_topic` / `mode_state_topic` | 开关命令 / 回显主题 |
 | `switch_command_topics` | 38 ℃ / 42 ℃ 快捷按钮命令主题 |
-| `sensor_state_topics` | 9 个传感器状态主题（按字段名列出） |
+| `sensor_state_topics` | 9 个传感器状态主题（按中文名列出） |
+| `sensor_discovery_topics` | 9 个传感器自动发现主题（按中文名列出） |
 | `subscribed_topics` | 集成实际订阅的命令主题 |
 | `discovery_topics` | 自动发现配置主题 |
 

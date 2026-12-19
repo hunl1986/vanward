@@ -29,6 +29,7 @@ from .const import (
     CONF_MODEL,
     CONTROL_MODE_LOCAL,
     MQTT_SENSOR_KEYS,
+    MQTT_SENSOR_NAMES,
     mqtt_tail,
 )
 from .mqtt_client import signal_state_update
@@ -367,36 +368,57 @@ class VanwardMqttTopicSensor(SensorEntity):
 
     @property
     def extra_state_attributes(self) -> dict:
-        """完整主题清单：命令、状态、订阅与旧主题清理."""
+        """完整主题清单：中文名对完整主题，命令、状态、发现一次看全."""
         topics = self._topics
-        sensor_topics = {
-            key: topics.get(f"sensor_{key}", "") for key in MQTT_SENSOR_KEYS
+        tail = mqtt_tail(self._entry_data)
+        sensor_states = {
+            MQTT_SENSOR_NAMES[key]: topics.get(f"sensor_{key}", "")
+            for key in MQTT_SENSOR_KEYS
         }
+        sensor_discovery = {
+            MQTT_SENSOR_NAMES[key]: (
+                f"homeassistant/sensor/wanghe_sensor_{key}_{tail}/config"
+            )
+            for key in MQTT_SENSOR_KEYS
+        }
+        climate_discovery = f"homeassistant/climate/wanghe_{tail}/config"
+
+        # 按「名称：主题」逐行列好，设备页直接照抄即可
+        lines = [
+            f"MQTT 服务器：{self._attr_native_value}",
+            f"主题尾号：{tail}",
+            f"目标温度（命令/回显）：{topics.get('temp_cmd', '')}",
+            f"开关（命令/回显）：{topics.get('mode_cmd', '')}",
+            f"38℃快捷（命令）：{topics.get('switch_38', '')}",
+            f"42℃快捷（命令）：{topics.get('switch_42', '')}",
+        ]
+        for key in MQTT_SENSOR_KEYS:
+            name = MQTT_SENSOR_NAMES[key]
+            lines.append(f"{name}（状态）：{sensor_states[name]}")
+            lines.append(f"{name}（发现）：{sensor_discovery[name]}")
+        lines.append(f"温控面板（发现）：{climate_discovery}")
+
         return {
             "broker": self._attr_native_value,
-            "topic_suffix": mqtt_tail(self._entry_data),
+            "topic_suffix": tail,
+            "主题清单": lines,
             "temperature_command_topic": topics.get("temp_cmd", ""),
             "temperature_state_topic": topics.get("temp_cmd", ""),
             "mode_command_topic": topics.get("mode_cmd", ""),
             "mode_state_topic": topics.get("mode_cmd", ""),
-            "switch_command_topics": [
-                topics.get("switch_38", ""),
-                topics.get("switch_42", ""),
-            ],
-            "sensor_state_topics": sensor_topics,
+            "switch_command_topics": {
+                "38℃": topics.get("switch_38", ""),
+                "42℃": topics.get("switch_42", ""),
+            },
+            "sensor_state_topics": sensor_states,
+            "sensor_discovery_topics": sensor_discovery,
             "subscribed_topics": [
                 topics.get("temp_cmd", ""),
                 topics.get("mode_cmd", ""),
                 topics.get("switch_38", ""),
                 topics.get("switch_42", ""),
             ],
-            "discovery_topics": [
-                f"homeassistant/climate/wanghe_{mqtt_tail(self._entry_data)}/config",
-                *[
-                    f"homeassistant/sensor/wanghe_sensor_{key}_{mqtt_tail(self._entry_data)}/config"
-                    for key in MQTT_SENSOR_KEYS
-                ],
-            ],
+            "discovery_topics": [climate_discovery, *sensor_discovery.values()],
             "legacy_cleanup": "升级时自动清空旧固定主题的 retained 发现配置",
             "note": "每台设备的主题都带 DeviceId 末 6 位，多台同时开 MQTT 互不覆盖",
         }

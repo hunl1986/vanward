@@ -1219,6 +1219,15 @@ async def scoping_tests():
         and all(attrs["sensor_state_topics"].values()),
         attrs,
     )
+    check(
+        "11-15 MQTT 主题清单按中文名逐行列出完整主题",
+        "实时产水（状态）：homeassistant/sensor/wanghe_sensor_sscs_111111/state"
+        in attrs["主题清单"]
+        and "实时产水（发现）：homeassistant/sensor/wanghe_sensor_sscs_111111/config"
+        in attrs["主题清单"]
+        and len(attrs["主题清单"]) == 25,
+        attrs["主题清单"],
+    )
 
 
 # ================================================================ 汇总

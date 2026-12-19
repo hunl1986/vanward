@@ -120,6 +120,19 @@ MQTT_SENSOR_KEYS: Final = (
     "zhql",
 )
 
+# 主题说明书里的中文名，和 MQTT_SENSOR_KEYS 一一对应
+MQTT_SENSOR_NAMES: Final = {
+    "kgzt": "开关状态",
+    "sdwd": "设定温度",
+    "jswd": "进水温度",
+    "dqsw": "当前水温",
+    "xhzt": "巡航状态",
+    "sscs": "实时产水",
+    "zhsl": "总耗水量",
+    "sshq": "实时耗气",
+    "zhql": "总耗气量",
+}
+
 
 def is_range_hood(entry_data: dict) -> bool:
     """是否烟机（品类名或型号前缀判断）."""
