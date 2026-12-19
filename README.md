@@ -4,7 +4,7 @@
 
 不需要抓包、不需要自己算 `messageId` / `timestamp` / `signature`，也不需要手填 `USER_ID` / `DEVICE_ID` / `NAMESPACE`。
 
-- 版本：v1.2.2
+- 版本：v1.3.0
 - 适用：能连「万和智能」App 的万和物联网设备
   - 热水器：完整功能（开关 / 调温 / 卫浴模式 / 巡航 / 能耗 / 本地 UDP 直连）
   - 其它设备：云端状态展示（开关控制暂未适配，型号不同状态数组含义不同）
@@ -133,9 +133,12 @@
 
 | 用途 | 主题 |
 |------|------|
-| 目标温度命令 / 回显 | `homeassistant/climate/wanghe_<尾号>/set` |
-| 开关命令 / 回显 | `homeassistant/climate/wanghe_heat_<尾号>/set`（`heat` / `off`） |
+| 目标温度命令 / 状态 | `homeassistant/climate/wanghe_<尾号>/set` / `.../state` |
+| 开关命令 / 状态 | `homeassistant/climate/wanghe_heat_<尾号>/set` / `.../state`（`heat` / `off`） |
+| 38 ℃ / 42 ℃ 快捷命令（可选） | `homeassistant/switch/wanghe_switch_38_<尾号>/set` / `..._42_<尾号>/set` |
 | 传感器状态（9 个） | `homeassistant/sensor/wanghe_sensor_<字段>_<尾号>/state` |
+
+> **v1.3.0 主题调整**：状态与命令彻底分开（`/set` 只收命令，`/state` 只发状态）。之前把回显写在 `/set` 上，会让 MQTT 命令被自己的状态回显反复触发；现在不会再循环。旧版仍可用，但建议把自动化里读状态的主题改到 `/state`。
 
 `<字段>` 为 `kgzt`（开关）/ `sdwd`（设定温度）/ `jswd`（进水温度）/ `dqsw`（当前水温）/ `xhzt`（巡航）/ `sscs`（实时产水）/ `zhsl`（总耗水）/ `sshq`（实时耗气）/ `zhql`（总耗气）。
 
@@ -153,8 +156,8 @@
 | `主题清单` | 全部主题的中文逐行清单：命令、回显、9 个传感器的状态与发现主题、温控面板发现主题 |
 | `broker` | MQTT 服务器地址 |
 | `topic_suffix` | 本设备主题尾号（`DeviceId` 末 6 位） |
-| `temperature_command_topic` / `temperature_state_topic` | 目标温度命令 / 回显主题 |
-| `mode_command_topic` / `mode_state_topic` | 开关命令 / 回显主题 |
+| `temperature_command_topic` / `temperature_state_topic` | 目标温度命令 / 状态主题 |
+| `mode_command_topic` / `mode_state_topic` | 开关命令 / 状态主题 |
 | `switch_command_topics` | 38 ℃ / 42 ℃ 快捷按钮命令主题 |
 | `sensor_state_topics` | 9 个传感器状态主题（按中文名列出） |
 | `sensor_discovery_topics` | 9 个传感器自动发现主题（按中文名列出） |

@@ -154,11 +154,11 @@ class _VanwardRangeHoodSelectBase(SelectEntity):
         except (TypeError, ValueError):
             return None
 
-    async def _async_send(self, **changes: int) -> None:
+    async def _async_send(self, **changes: int) -> bool:
         if self.ws_client is None:
             _LOGGER.warning("云端未连接，%s 未下发", self._attr_name)
-            return
-        await self.ws_client.async_set_range_hood(**changes)
+            return False
+        return bool(await self.ws_client.async_set_range_hood(**changes))
 
 
 class VanwardRangeHoodModeSelect(_VanwardRangeHoodSelectBase):
@@ -189,7 +189,8 @@ class VanwardRangeHoodModeSelect(_VanwardRangeHoodSelectBase):
         if code is None:
             _LOGGER.warning("未知烟机模式：%s", option)
             return
-        await self._async_send(mode=code)
+        if not await self._async_send(mode=code):
+            return
         self._attr_current_option = option
         self.async_write_ha_state()
         _LOGGER.info("切换烟机模式：%s", option)
@@ -223,7 +224,8 @@ class VanwardRangeHoodSpeedSelect(_VanwardRangeHoodSelectBase):
             _LOGGER.warning("未知风速档位：%s", option)
             return
         level = int(option.removesuffix("档"))
-        await self._async_send(speed=level)
+        if not await self._async_send(speed=level):
+            return
         self._attr_current_option = option
         self.async_write_ha_state()
         _LOGGER.info("切换烟机风速：%s", option)

@@ -1154,12 +1154,15 @@ async def scoping_tests():
         topics_a,
     )
     check(
-        "11-10 气候发现里的状态/命令主题也带尾号",
+        "11-10 气候发现里的状态/命令主题分开且带尾号",
         config_a.get("mode_command_topic") == topics_a["mode_cmd"]
         and config_a.get("temperature_command_topic") == topics_a["temp_cmd"]
+        and config_a.get("mode_state_topic") == topics_a["mode_state"]
+        and config_a.get("temperature_state_topic") == topics_a["temp_state"]
+        and topics_a["mode_state"] != topics_a["mode_cmd"]
         and "111111" in config_a.get("mode_command_topic", "")
         and config_a.get("mode_command_topic") != config_b.get("mode_command_topic"),
-        (config_a.get("mode_command_topic"), config_b.get("mode_command_topic")),
+        (config_a.get("mode_command_topic"), config_a.get("mode_state_topic")),
     )
 
     # 本地客户端发布状态：只写自己的主题
@@ -1173,11 +1176,29 @@ async def scoping_tests():
     )
     pub_topics = [topic for topic, _ in publisher_a.published]
     check(
-        "11-11 本地状态发布只写本设备主题",
+        "11-11 本地状态发布只写状态主题，不碰命令主题",
         bool(pub_topics)
         and all("111111" in topic for topic in pub_topics)
-        and not any("222222" in topic for topic in pub_topics),
+        and not any("222222" in topic for topic in pub_topics)
+        and topics_a["temp_state"] in pub_topics
+        and topics_a["mode_state"] in pub_topics
+        and topics_a["temp_cmd"] not in pub_topics
+        and topics_a["mode_cmd"] not in pub_topics,
         pub_topics,
+    )
+
+    # 云端状态也走同一个发布器（之前云端控制时 MQTT 完全没有状态）
+    cloud_pub = RecordingMqtt()
+    core.mqtt_state_publisher(cloud_pub, topics_a)(
+        {"power": True, "switch": "打开", "set_temp": 42, "current_temp": 40}
+    )
+    cloud_topics = [topic for topic, _ in cloud_pub.published]
+    check(
+        "11-11b 云端状态也会发到本设备 MQTT 主题",
+        topics_a["mode_state"] in cloud_topics
+        and topics_a["temp_state"] in cloud_topics
+        and topics_a["sensor_dqsw"] in cloud_topics,
+        cloud_topics,
     )
 
     # MQTT 客户端保存本设备主题（connect 时据此订阅，不再订阅旧固定主题）
@@ -1212,9 +1233,11 @@ async def scoping_tests():
         (topic_entity._attr_native_value, attrs.get("topic_suffix")),
     )
     check(
-        "11-14 MQTT 主题实体列出命令与 9 个状态主题",
+        "11-14 MQTT 主题实体列出命令与状态主题",
         attrs["temperature_command_topic"] == topics_a["temp_cmd"]
+        and attrs["temperature_state_topic"] == topics_a["temp_state"]
         and attrs["mode_command_topic"] == topics_a["mode_cmd"]
+        and attrs["mode_state_topic"] == topics_a["mode_state"]
         and len(attrs["sensor_state_topics"]) == 9
         and all(attrs["sensor_state_topics"].values()),
         attrs,
@@ -1225,7 +1248,9 @@ async def scoping_tests():
         in attrs["主题清单"]
         and "实时产水（发现）：homeassistant/sensor/wanghe_sensor_sscs_111111/config"
         in attrs["主题清单"]
-        and len(attrs["主题清单"]) == 25,
+        and "目标温度（状态）：homeassistant/climate/wanghe_111111/state"
+        in attrs["主题清单"]
+        and len(attrs["主题清单"]) == 27,
         attrs["主题清单"],
     )
 

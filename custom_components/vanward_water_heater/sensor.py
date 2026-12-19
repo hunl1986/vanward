@@ -387,8 +387,10 @@ class VanwardMqttTopicSensor(SensorEntity):
         lines = [
             f"MQTT 服务器：{self._attr_native_value}",
             f"主题尾号：{tail}",
-            f"目标温度（命令/回显）：{topics.get('temp_cmd', '')}",
-            f"开关（命令/回显）：{topics.get('mode_cmd', '')}",
+            f"目标温度（命令）：{topics.get('temp_cmd', '')}",
+            f"目标温度（状态）：{topics.get('temp_state', '')}",
+            f"开关（命令）：{topics.get('mode_cmd', '')}",
+            f"开关（状态）：{topics.get('mode_state', '')}",
             f"38℃快捷（命令）：{topics.get('switch_38', '')}",
             f"42℃快捷（命令）：{topics.get('switch_42', '')}",
         ]
@@ -403,9 +405,9 @@ class VanwardMqttTopicSensor(SensorEntity):
             "topic_suffix": tail,
             "主题清单": lines,
             "temperature_command_topic": topics.get("temp_cmd", ""),
-            "temperature_state_topic": topics.get("temp_cmd", ""),
+            "temperature_state_topic": topics.get("temp_state", ""),
             "mode_command_topic": topics.get("mode_cmd", ""),
-            "mode_state_topic": topics.get("mode_cmd", ""),
+            "mode_state_topic": topics.get("mode_state", ""),
             "switch_command_topics": {
                 "38℃": topics.get("switch_38", ""),
                 "42℃": topics.get("switch_42", ""),

@@ -576,7 +576,8 @@ class VanwardLocalClient:
         state["ip"] = self.device_ip
         state["kind"] = kind
         self._last_dispatched = state
-        self._publish_mqtt(state)
+        # MQTT 发布统一由 __init__.py 挂在状态信号上，本地/云端共用一套，
+        # 这里不再直接 publish，避免同一条状态发两次。
         self._dispatch(state)
 
     def _dispatch(self, state: dict[str, Any]) -> None:
@@ -605,19 +606,22 @@ class VanwardLocalClient:
             return
         try:
             topics = self.topics
-            publisher(topics["sensor_kgzt"], str(state.get("switch", "")))
-            publisher(topics["sensor_sdwd"], str(state.get("set_temp", "")))
-            publisher(topics["sensor_dqsw"], str(state.get("current_temp", "")))
-            publisher(topics["sensor_jswd"], str(state.get("inlet_temp", "")))
-            publisher(topics["sensor_xhzt"], str(state.get("cruise_mode", "")))
-            publisher(topics["sensor_sscs"], str(state.get("real_time_water", "")))
-            publisher(topics["sensor_zhsl"], str(state.get("total_water", "")))
-            publisher(topics["sensor_sshq"], str(state.get("real_time_gas") or 0))
-            publisher(topics["sensor_zhql"], str(state.get("total_gas", "")))
+            # 状态写独立的 state 主题，命令主题只收不发，避免自己发自己收
+            publisher(topics["sensor_kgzt"], str(state.get("switch", "")), retain=True)
+            publisher(topics["sensor_sdwd"], str(state.get("set_temp", "")), retain=True)
+            publisher(topics["sensor_dqsw"], str(state.get("current_temp", "")), retain=True)
+            publisher(topics["sensor_jswd"], str(state.get("inlet_temp", "")), retain=True)
+            publisher(topics["sensor_xhzt"], str(state.get("cruise_mode", "")), retain=True)
+            publisher(topics["sensor_sscs"], str(state.get("real_time_water", "")), retain=True)
+            publisher(topics["sensor_zhsl"], str(state.get("total_water", "")), retain=True)
+            publisher(topics["sensor_sshq"], str(state.get("real_time_gas") or 0), retain=True)
+            publisher(topics["sensor_zhql"], str(state.get("total_gas", "")), retain=True)
             publisher(
-                topics["mode_cmd"], "heat" if state.get("power") else "off"
+                topics["mode_state"],
+                "heat" if state.get("power") else "off",
+                retain=True,
             )
-            publisher(topics["temp_cmd"], str(state.get("set_temp", "")))
+            publisher(topics["temp_state"], str(state.get("set_temp", "")), retain=True)
         except Exception as err:  # noqa: BLE001 - MQTT 发布失败不影响本地
             _LOGGER.debug("MQTT 发布失败：%s", err)
 

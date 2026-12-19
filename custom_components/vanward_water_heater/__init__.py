@@ -181,6 +181,43 @@ def entity_unique_id(entry_data: dict[str, Any], suffix: str) -> str:
     return f"{prefix}_{suffix}"
 
 
+def mqtt_state_publisher(mqtt_client, topics: dict[str, str]):
+    """把任意来源（本地 UDP / 云端 ws）的状态统一发到本设备的 MQTT 主题."""
+
+    def _publish(state: dict[str, Any]) -> None:
+        if not topics:
+            return
+
+        def text(value: Any) -> str:
+            return "" if value is None else str(value)
+
+        values = {
+            "kgzt": state.get("switch", ""),
+            "sdwd": state.get("set_temp", ""),
+            "jswd": state.get("inlet_temp", ""),
+            "dqsw": state.get("current_temp", ""),
+            "xhzt": state.get("cruise_mode", ""),
+            "sscs": state.get("real_time_water", ""),
+            "zhsl": state.get("total_water", ""),
+            "sshq": state.get("real_time_gas") or 0,
+            "zhql": state.get("total_gas", ""),
+        }
+        for key, value in values.items():
+            topic = topics.get(f"sensor_{key}")
+            if topic:
+                mqtt_client.publish(topic, text(value), retain=True)
+        mode_topic = topics.get("mode_state")
+        temp_topic = topics.get("temp_state")
+        if mode_topic:
+            mqtt_client.publish(
+                mode_topic, "heat" if state.get("power") else "off", retain=True
+            )
+        if temp_topic:
+            mqtt_client.publish(temp_topic, text(state.get("set_temp")), retain=True)
+
+    return _publish
+
+
 def platforms_for(entry_data: dict[str, Any]) -> list[Platform]:
     """热水器建全套实体，其它设备只建云端状态实体."""
     if entry_data.get(CONF_IS_WATER_HEATER, True):
@@ -237,16 +274,27 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
             entry_id=entry.entry_id,
             topics=entry_topics,
         )
-        await hass.async_add_executor_job(mqtt_client.connect)
-        if is_water_heater:
+        try:
+            await hass.async_add_executor_job(mqtt_client.connect)
+        except Exception:  # noqa: BLE001 - MQTT 不可用不应拖垮整个集成
+            _LOGGER.exception("MQTT 启动失败，本次先不启用 MQTT；本地 / 云端控制继续")
+            try:
+                await hass.async_add_executor_job(mqtt_client.disconnect)
+            except Exception:  # noqa: BLE001
+                pass
+            mqtt_client = None
+        if mqtt_client is not None and is_water_heater:
             await hass.async_add_executor_job(
                 _send_discovery_configs, mqtt_client, entry.data
             )
-        _LOGGER.info(
-            "MQTT 已启用：%s:%s",
-            entry.data[CONF_HOST],
-            entry.data[CONF_PORT],
-        )
+        if mqtt_client is not None:
+            _LOGGER.info(
+                "MQTT 已启用：%s:%s",
+                entry.data[CONF_HOST],
+                entry.data[CONF_PORT],
+            )
+        else:
+            _LOGGER.warning("MQTT 本次未启用，检查 broker 地址与账号")
     else:
         _LOGGER.info("未配置 MQTT 服务器，状态只走%s", "本地 UDP" if control_mode == CONTROL_MODE_LOCAL else "云端 websocket")
 
@@ -291,6 +339,17 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
             hass, signal_command_received(entry.entry_id), state_store.handle_command
         )
     )
+
+    # MQTT 状态发布统一挂在本条目的状态信号上：本地 UDP 与云端 ws 都能发，
+    # 不会出现「云端控制时 MQTT 永远没有状态」的问题。
+    if mqtt_client is not None and is_water_heater:
+        entry.async_on_unload(
+            async_dispatcher_connect(
+                hass,
+                signal_state_update(entry.entry_id),
+                mqtt_state_publisher(mqtt_client, entry_topics),
+            )
+        )
 
     hass.data[DOMAIN][entry.entry_id] = {
         "mqtt_client": mqtt_client,
@@ -345,7 +404,7 @@ async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     )
 
     if unload_ok:
-        data = hass.data[DOMAIN].pop(entry.entry_id)
+        data = hass.data[DOMAIN].pop(entry.entry_id, None) or {}
         ws_client = data.get("ws_client")
         if ws_client is not None:
             await ws_client.async_stop()
@@ -362,10 +421,12 @@ async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
 
 def _send_discovery_configs(mqtt_client, entry_data: dict[str, Any] | None = None) -> None:
     """发送MQTT发现配置（第 4 屏填了 MQTT 服务器才调用）."""
-    import time
-
     entry_data = entry_data or {}
-    time.sleep(2)  # 等待MQTT连接建立
+
+    # 等 broker 真正连上再发，避免固定 sleep 在慢网络下丢掉全部发现配置
+    wait = getattr(mqtt_client, "wait_connected", None)
+    if wait is not None and not wait(5):
+        _LOGGER.warning("MQTT 5 秒内未连上，自动发现配置已缓存，连接成功后自动补发")
 
     device_info = {
         "identifiers": [str(entry_data.get(CONF_DEVICE_ID) or "wanghe101")],
@@ -391,9 +452,9 @@ def _send_discovery_configs(mqtt_client, entry_data: dict[str, Any] | None = Non
         "name": "万和热水器",
         "modes": ["off", "heat"],
         "temperature_command_topic": topics["temp_cmd"],
-        "temperature_state_topic": topics["temp_cmd"],
+        "temperature_state_topic": topics["temp_state"],
         "mode_command_topic": topics["mode_cmd"],
-        "mode_state_topic": topics["mode_cmd"],
+        "mode_state_topic": topics["mode_state"],
         "unique_id": f"wh100_{tail}",
         "device": device_info,
         "state_off": "OFF",
@@ -461,6 +522,5 @@ def _send_discovery_configs(mqtt_client, entry_data: dict[str, Any] | None = Non
             f"homeassistant/sensor/{sensor_id}/state", "", retain=True
         )
 
-    time.sleep(0.5)
-    mqtt_client.publish(topics["temp_cmd"], "42", retain=True)
-    mqtt_client.publish(topics["mode_cmd"], "off", retain=True)
+    # 不再向命令主题写入初始值：命令主题只由用户写入，避免重连时被
+    # retained 命令误触发一次开关 / 调温。状态等设备首帧广播后自然发布。

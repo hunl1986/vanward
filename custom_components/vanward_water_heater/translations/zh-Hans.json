@@ -138,5 +138,33 @@
             "local_no_response": "热水器在 7799 端口没有应答。请确认浴控器已绑定、HA 与热水器在同一网段；确实要保存可勾选「无应答也保存」。",
             "unknown": "发生未知错误，请查看 Home Assistant 日志"
         }
+    },
+    "services": {
+        "set_status": {
+            "name": "万和 · 通用云端写状态",
+            "description": "把状态写回万和云。非热水器（油烟机、灶具等）没有公开字段表，可以传 index + value 改一项，或直接传完整 status 数组；先用「云端状态」传感器的 status_0…status_39 属性判断哪一项是你要的功能。",
+            "fields": {
+                "entry_id": {
+                    "name": "配置条目",
+                    "description": "只对某台设备下发时填它的 entry_id；留空且不填 device_id 时只对非热水器设备生效（热水器请用 climate 实体）。"
+                },
+                "device_id": {
+                    "name": "万和设备号",
+                    "description": "按万和云里的设备号筛选设备。"
+                },
+                "index": {
+                    "name": "状态下标",
+                    "description": "要改的项在状态数组里的下标（0~63）。"
+                },
+                "value": {
+                    "name": "目标值",
+                    "description": "该下标要写入的值。"
+                },
+                "status": {
+                    "name": "完整状态数组",
+                    "description": "直接整包下发这个数组（优先级高于 index / value），长度需与设备一致。"
+                }
+            }
+        }
     }
 }

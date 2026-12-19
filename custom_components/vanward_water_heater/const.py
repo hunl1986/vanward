@@ -165,7 +165,9 @@ def mqtt_topics(entry_data: dict) -> dict[str, str]:
     tail = mqtt_tail(entry_data)
     topics = {
         "temp_cmd": f"homeassistant/climate/wanghe_{tail}/set",
+        "temp_state": f"homeassistant/climate/wanghe_{tail}/state",
         "mode_cmd": f"homeassistant/climate/wanghe_heat_{tail}/set",
+        "mode_state": f"homeassistant/climate/wanghe_heat_{tail}/state",
         "switch_38": f"homeassistant/switch/wanghe_switch_38_{tail}/set",
         "switch_42": f"homeassistant/switch/wanghe_switch_42_{tail}/set",
     }

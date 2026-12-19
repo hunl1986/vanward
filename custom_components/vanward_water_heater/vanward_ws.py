@@ -551,9 +551,13 @@ class VanwardWSClient:
     async def async_stop(self) -> None:
         """停止后台任务并断开连接."""
         self._stop = True
-        if self._task is not None:
-            self._task.cancel()
-            self._task = None
+        task, self._task = self._task, None
+        if task is not None:
+            task.cancel()
+            try:
+                await task
+            except asyncio.CancelledError:
+                pass
         await self._async_close()
 
     async def _async_close(self) -> None:
@@ -687,7 +691,11 @@ class VanwardWSClient:
 
     def _apply_read_status(self, status: list[int]) -> None:
         """保存读状态 -> 换算写状态 -> 推给实体."""
-        self._read_status = [int(value) for value in status]
+        try:
+            self._read_status = [int(value) for value in status]
+        except (TypeError, ValueError):
+            _LOGGER.warning("设备状态里有非数字，整帧已忽略：%s", status[:20])
+            return
         self._write_status = self._build_write_status(self._read_status)
         self._dispatch_state()
 

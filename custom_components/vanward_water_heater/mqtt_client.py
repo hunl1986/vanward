@@ -49,14 +49,24 @@ class MQTTClient:
         self.topics = dict(topics or {})
         self._client: mqtt.Client | None = None
         self._connected = False
+        self._connected_event = threading.Event()
         self._lock = threading.Lock()
         self._callbacks: dict[str, list[Callable]] = {}
+        # 发现配置缓存：broker 晚连上时，连上后自动补发一次
+        self._configs: dict[str, str] = {}
+
+    def wait_connected(self, timeout: float = 10.0) -> bool:
+        """等待 broker 连上（供发现配置在 executor 里阻塞调用）."""
+        return self._connected_event.wait(timeout)
 
     def connect(self) -> None:
         """Connect to MQTT broker (blocking call)."""
         try:
-            # 兼容paho-mqtt 1.x和2.x API
-            client_id = f"ha_vanward_waterheater_{int(time.time())}"
+            # 兼容paho-mqtt 1.x和2.x API。
+            # client_id 必须按配置条目区分：只用秒级时间戳时，同一秒添加的
+            # 多台设备会拿到相同 ID，broker 会把前一条踢下线。
+            suffix = (self.entry_id or "")[-12:] or str(int(time.time() * 1000))
+            client_id = f"ha_vanward_{suffix}"
             try:
                 self._client = mqtt.Client(
                     mqtt.CallbackAPIVersion.VERSION1,
@@ -111,14 +121,20 @@ class MQTTClient:
         with self._lock:
             if self._client:
                 try:
-                    self._client.loop_stop()
+                    # 先发 DISCONNECT 再停网络线程，避免 loop_stop 先把连接掐掉
                     self._client.disconnect()
+                    self._client.loop_stop()
                 except Exception:
                     pass
                 self._connected = False
+                self._connected_event.clear()
 
     def publish(self, topic: str, payload: str, retain: bool = False, qos: int = 0) -> None:
         """Publish message to MQTT topic."""
+        # 发现配置先缓存；即使此刻还没连上，_on_connect 会补发
+        if retain and topic.endswith("/config"):
+            self._configs[topic] = payload
+
         if self._client and self._connected:
             try:
                 self._client.publish(topic, payload, qos=qos, retain=retain)
@@ -126,7 +142,8 @@ class MQTTClient:
             except Exception as e:
                 _LOGGER.error("Failed to publish to %s: %s", topic, str(e))
         else:
-            _LOGGER.warning("MQTT not connected, cannot publish to %s", topic)
+            # 状态每秒都会发布，断线时只记 debug，避免刷满日志
+            _LOGGER.debug("MQTT not connected, skipped publish to %s", topic)
 
     def subscribe(self, topic: str, callback: Callable | None = None) -> None:
         """Subscribe to MQTT topic."""
@@ -153,6 +170,7 @@ class MQTTClient:
 
         if rc_code == 0:
             self._connected = True
+            self._connected_event.set()
             _LOGGER.info("✅ 成功连接到MQTT broker %s:%s", self.host, self.port)
 
             # 重新订阅所有主题
@@ -160,14 +178,20 @@ class MQTTClient:
             for topic in self._callbacks.keys():
                 client.subscribe(topic, qos)
                 _LOGGER.debug("Subscribed to %s", topic)
+
+            # 补发缓存的自动发现配置（首次连接慢或断线重连都覆盖）
+            for topic, payload in list(self._configs.items()):
+                client.publish(topic, payload, qos=1, retain=True)
         else:
             self._connected = False
+            self._connected_event.clear()
             error_msg = rc_messages.get(rc_code, f"未知错误")
             _LOGGER.error("❌ MQTT连接失败，错误码 %s: %s", rc_code, error_msg)
 
     def _on_disconnect(self, client, userdata, rc):
         """On disconnect callback."""
         self._connected = False
+        self._connected_event.clear()
         if rc != 0:
             _LOGGER.warning("Unexpected MQTT disconnection, will auto-reconnect")
 

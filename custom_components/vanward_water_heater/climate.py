@@ -235,25 +235,25 @@ class VanwardWaterHeaterClimate(ClimateEntity):
 
     @callback
     def _handle_command(self, command: dict) -> None:
-        """Handle MQTT command messages（只认本设备的主题）."""
+        """Handle MQTT command messages（只认本设备的命令主题）."""
         topic = command.get("topic", "")
-        payload = command.get("payload", "")
+        payload = str(command.get("payload", "")).strip()
         mode_topic = self._topics.get("mode_cmd")
         temp_topic = self._topics.get("temp_cmd")
 
         if mode_topic and topic == mode_topic:
             if payload == "heat" and self._hvac_mode != HVACMode.HEAT:
-                self._hvac_mode = HVACMode.HEAT
-                self.async_write_ha_state()
+                self._apply_hvac_mode(HVACMode.HEAT)
             elif payload == "off" and self._hvac_mode != HVACMode.OFF:
-                self._hvac_mode = HVACMode.OFF
-                self.async_write_ha_state()
-
+                self._apply_hvac_mode(HVACMode.OFF)
         elif temp_topic and topic == temp_topic:
             try:
                 temp = float(payload)
-                if self._attr_min_temp <= temp <= self._attr_max_temp and self._target_temp != temp:
-                    self._target_temp = temp
-                    self.async_write_ha_state()
             except ValueError:
-                pass
+                return
+            if self._attr_min_temp <= temp <= self._attr_max_temp:
+                self._apply_temperature(temp)
+        elif topic == self._topics.get("switch_38"):
+            self._apply_temperature(38)
+        elif topic == self._topics.get("switch_42"):
+            self._apply_temperature(42)
