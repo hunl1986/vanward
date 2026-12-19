@@ -300,18 +300,30 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
 
     # 本地 UDP 通道：只有热水器才需要（本地控制负责收发，云端控制只做状态补充）。
     # 非热水器一律不绑 7799，否则会认领到隔壁热水器的广播、把别人的状态写进自己的实体。
+    # 云端模式又没有 IP / fId 时也跳过：UDP 报文不带 DeviceId，无法安全判断是哪一台，
+    # 宁可只用云端状态，也不能让多台热水器互相串状态。
     local_client = None
     if is_water_heater:
-        local_client = VanwardLocalClient(
-            hass,
-            device_ip=str(entry.data.get(CONF_DEVICE_IP) or ""),
-            fid=str(entry.data.get(CONF_FID) or ""),
-            port=UDP_PORT,
-            mqtt_client=mqtt_client,
-            entry_id=entry.entry_id,
-            topics=entry_topics,
+        has_local_identity = bool(
+            str(entry.data.get(CONF_DEVICE_IP) or "").strip()
+            or str(entry.data.get(CONF_FID) or "").strip()
         )
-        await hass.async_add_executor_job(local_client.start)
+        if control_mode == CONTROL_MODE_LOCAL or has_local_identity:
+            local_client = VanwardLocalClient(
+                hass,
+                device_ip=str(entry.data.get(CONF_DEVICE_IP) or ""),
+                fid=str(entry.data.get(CONF_FID) or ""),
+                port=UDP_PORT,
+                mqtt_client=mqtt_client,
+                entry_id=entry.entry_id,
+                topics=entry_topics,
+            )
+            await hass.async_add_executor_job(local_client.start)
+        else:
+            _LOGGER.info(
+                "云端控制且没有热水器 IP / fId，跳过 UDP 通道；"
+                "如需局域网实时水温，可在集成「配置」里切到本地并填写 IP"
+            )
 
     # 云端 websocket：只有「云端控制」或「非热水器」才连
     ws_client: VanwardWSClient | None = None
@@ -364,12 +376,24 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         "control_mode": control_mode,
     }
 
-    await hass.config_entries.async_forward_entry_setups(
-        entry, platforms_for(entry.data)
-    )
+    try:
+        await hass.config_entries.async_forward_entry_setups(
+            entry, platforms_for(entry.data)
+        )
+    except Exception:
+        # 平台装载失败时把已启动的 MQTT / UDP / WS 线程收掉，避免配置条目
+        # 处于 SETUP_ERROR 却还在后台跑、占着 7799 或 MQTT 连接。
+        _LOGGER.exception("万和集成平台装载失败，正在回收已启动的资源")
+        await _async_release_entry_resources(hass, entry.entry_id)
+        raise
 
     if ws_client is not None:
-        await ws_client.async_start()
+        try:
+            await ws_client.async_start()
+        except Exception:
+            _LOGGER.exception("云端 websocket 启动失败，正在回收已启动的资源")
+            await _async_release_entry_resources(hass, entry.entry_id)
+            raise
 
     _LOGGER.info(
         "万和集成已启动：%s｜%s｜%s",
@@ -397,6 +421,30 @@ async def async_migrate_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     return True
 
 
+async def _async_release_entry_resources(hass: HomeAssistant, entry_id: str) -> None:
+    """停止某条配置条目的云端 / 本地 / MQTT 资源（卸载与启动失败共用）."""
+    data = hass.data.get(DOMAIN, {}).pop(entry_id, None) or {}
+    ws_client = data.get("ws_client")
+    if ws_client is not None:
+        try:
+            await ws_client.async_stop()
+        except Exception:  # noqa: BLE001 - 卸载不应被单个资源拖垮
+            _LOGGER.exception("停止云端 websocket 失败")
+    local_client = data.get("local_client")
+    if local_client is not None:
+        try:
+            await hass.async_add_executor_job(local_client.stop)
+        except Exception:  # noqa: BLE001
+            _LOGGER.exception("停止本地 UDP 监听失败")
+    mqtt_client = data.get("mqtt_client")
+    if mqtt_client is not None:
+        # paho 的 loop_stop() 会 join 线程，必须放到 executor，否则卡事件循环
+        try:
+            await hass.async_add_executor_job(mqtt_client.disconnect)
+        except Exception:  # noqa: BLE001
+            _LOGGER.exception("断开 MQTT 失败")
+
+
 async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     """Unload a config entry."""
     unload_ok = await hass.config_entries.async_unload_platforms(
@@ -404,17 +452,7 @@ async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     )
 
     if unload_ok:
-        data = hass.data[DOMAIN].pop(entry.entry_id, None) or {}
-        ws_client = data.get("ws_client")
-        if ws_client is not None:
-            await ws_client.async_stop()
-        local_client = data.get("local_client")
-        if local_client is not None:
-            await hass.async_add_executor_job(local_client.stop)
-        mqtt_client = data.get("mqtt_client")
-        if mqtt_client is not None:
-            # paho 的 loop_stop() 会 join 线程，必须放到 executor，否则卡事件循环
-            await hass.async_add_executor_job(mqtt_client.disconnect)
+        await _async_release_entry_resources(hass, entry.entry_id)
 
     return unload_ok
 

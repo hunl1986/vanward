@@ -17,7 +17,11 @@ from homeassistant.helpers.dispatcher import async_dispatcher_connect
 
 from . import DOMAIN, entity_unique_id
 from .const import CONTROL_MODE_LOCAL
-from .mqtt_client import signal_command_received, signal_state_update
+from .mqtt_client import (
+    signal_command_received,
+    signal_connection_update,
+    signal_state_update,
+)
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -108,16 +112,28 @@ class VanwardWaterHeaterClimate(ClimateEntity):
             )
         )
 
+        # 云端连上 / 断开时刷新 available，避免断线后一直显示可用
+        self.async_on_remove(
+            async_dispatcher_connect(
+                self.hass,
+                signal_connection_update(self._entry_id),
+                self._handle_connection_update,
+            )
+        )
+
+    @callback
+    def _handle_connection_update(self) -> None:
+        """云端连接变化时刷新可用性."""
+        self.async_write_ha_state()
+
     @property
     def available(self) -> bool:
-        """收到过状态，或本地/云端通道在线."""
+        """本地看 UDP 监听，云端看 websocket 连接；老配置没有 ws 时退回状态缓存."""
         if self._local_mode:
-            return self._state_seen or bool(
-                self.local_client is not None and self.local_client.available
-            )
-        return self._state_seen or bool(
-            self.ws_client is not None and self.ws_client.connected
-        )
+            return self.local_client is not None and self.local_client.available
+        if self.ws_client is not None:
+            return self.ws_client.connected
+        return self._state_seen
 
     @property
     def hvac_mode(self) -> HVACMode:
@@ -166,7 +182,11 @@ class VanwardWaterHeaterClimate(ClimateEntity):
         if temperature is None:
             return
 
-        value = int(temperature)
+        try:
+            value = int(temperature)
+        except (TypeError, ValueError, OverflowError):
+            _LOGGER.warning("温度值不是整数：%s，已忽略", temperature)
+            return
         if value < self._attr_min_temp or value > self._attr_max_temp:
             _LOGGER.warning("温度 %s℃ 超出可设范围，已忽略", value)
             return
@@ -219,14 +239,20 @@ class VanwardWaterHeaterClimate(ClimateEntity):
                 changed = True
 
         if state.get("current_temp") is not None:
-            new_temp = float(state["current_temp"])
-            if self._current_temp != new_temp:
+            try:
+                new_temp = float(state["current_temp"])
+            except (TypeError, ValueError, OverflowError):
+                new_temp = None
+            if new_temp is not None and self._current_temp != new_temp:
                 self._current_temp = new_temp
                 changed = True
 
         if "set_temp" in state:
-            new_set_temp = float(state["set_temp"])
-            if self._target_temp != new_set_temp:
+            try:
+                new_set_temp = float(state["set_temp"])
+            except (TypeError, ValueError, OverflowError):
+                new_set_temp = None
+            if new_set_temp is not None and self._target_temp != new_set_temp:
                 self._target_temp = new_set_temp
                 changed = True
 

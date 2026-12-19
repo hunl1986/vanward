@@ -31,7 +31,7 @@ from .const import (
     RANGE_HOOD_LIGHT_INDEX,
     is_range_hood,
 )
-from .mqtt_client import signal_state_update
+from .mqtt_client import signal_connection_update, signal_state_update
 from .vanward_local import FLAG_BOOST, FLAG_SINGLE_CRUISE
 
 _LOGGER = logging.getLogger(__name__)
@@ -116,6 +116,15 @@ class VanwardFlagSwitch(SwitchEntity):
         self._attr_device_info = device_info
         self._attr_is_on = False
 
+    @property
+    def available(self) -> bool:
+        """本地看 UDP 监听，云端看 websocket 连接."""
+        if self._local_mode:
+            return self.local_client is not None and self.local_client.available
+        if self.ws_client is not None:
+            return self.ws_client.connected
+        return True
+
     async def async_added_to_hass(self) -> None:
         """Subscribe to state updates."""
         await super().async_added_to_hass()
@@ -124,6 +133,18 @@ class VanwardFlagSwitch(SwitchEntity):
                 self.hass, signal_state_update(self._entry_id), self._handle_state_update
             )
         )
+        self.async_on_remove(
+            async_dispatcher_connect(
+                self.hass,
+                signal_connection_update(self._entry_id),
+                self._handle_connection_update,
+            )
+        )
+
+    @callback
+    def _handle_connection_update(self) -> None:
+        """连接变化时刷新可用性."""
+        self.async_write_ha_state()
 
     @callback
     def _handle_state_update(self, state: dict) -> None:
@@ -131,7 +152,10 @@ class VanwardFlagSwitch(SwitchEntity):
         flags = state.get("flags")
         if flags is None:
             return
-        value = bool(int(flags) & self._mask)
+        try:
+            value = bool(int(flags) & self._mask)
+        except (TypeError, ValueError, OverflowError):
+            return
         if value != self._attr_is_on:
             self._attr_is_on = value
             self.async_write_ha_state()
@@ -184,13 +208,18 @@ class VanwardCloudPowerSwitch(SwitchEntity):
         self._attr_is_on = None
 
     @property
+    def available(self) -> bool:
+        """云端连接断开时置为不可用."""
+        return self.ws_client is not None and self.ws_client.connected
+
+    @property
     def extra_state_attributes(self) -> dict:
         """把用到的下标和值暴露出来，方便在开发者工具里核对."""
         return {
             "状态下标": self._index,
             "开值": self._on_value,
             "关值": self._off_value,
-            "控制方式": "云端整包状态回传",
+            "控制方式": "烟机短控制帧" if self._range_hood else "云端整包状态回传",
         }
 
     async def async_added_to_hass(self) -> None:
@@ -201,6 +230,18 @@ class VanwardCloudPowerSwitch(SwitchEntity):
                 self.hass, signal_state_update(self._entry_id), self._handle_state_update
             )
         )
+        self.async_on_remove(
+            async_dispatcher_connect(
+                self.hass,
+                signal_connection_update(self._entry_id),
+                self._handle_connection_update,
+            )
+        )
+
+    @callback
+    def _handle_connection_update(self) -> None:
+        """云端连接变化时刷新可用性."""
+        self.async_write_ha_state()
 
     @callback
     def _handle_state_update(self, state: dict) -> None:
@@ -210,7 +251,7 @@ class VanwardCloudPowerSwitch(SwitchEntity):
             return
         try:
             value = int(raw[self._index])
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, OverflowError):
             return
         is_on = value == self._on_value
         if is_on != self._attr_is_on:
@@ -276,6 +317,11 @@ class VanwardRangeHoodSwitch(SwitchEntity):
         self._attr_is_on = None
 
     @property
+    def available(self) -> bool:
+        """云端连接断开时置为不可用."""
+        return self.ws_client is not None and self.ws_client.connected
+
+    @property
     def extra_state_attributes(self) -> dict:
         """暴露回读下标，方便核对."""
         return {"状态下标": self._index, "控制方式": "烟机短控制帧"}
@@ -288,6 +334,18 @@ class VanwardRangeHoodSwitch(SwitchEntity):
                 self.hass, signal_state_update(self._entry_id), self._handle_state_update
             )
         )
+        self.async_on_remove(
+            async_dispatcher_connect(
+                self.hass,
+                signal_connection_update(self._entry_id),
+                self._handle_connection_update,
+            )
+        )
+
+    @callback
+    def _handle_connection_update(self) -> None:
+        """云端连接变化时刷新可用性."""
+        self.async_write_ha_state()
 
     @callback
     def _handle_state_update(self, state: dict) -> None:
@@ -297,7 +355,7 @@ class VanwardRangeHoodSwitch(SwitchEntity):
             return
         try:
             is_on = bool(int(raw[self._index]))
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, OverflowError):
             return
         if is_on != self._attr_is_on:
             self._attr_is_on = is_on

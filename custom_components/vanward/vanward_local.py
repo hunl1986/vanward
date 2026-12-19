@@ -129,7 +129,7 @@ def status_list(payload: dict[str, Any]) -> list[int]:
     for value in status:
         try:
             result.append(int(float(value)))
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, OverflowError):
             result.append(0)
     return result
 
@@ -235,13 +235,16 @@ def _open_socket(bind_port: int = UDP_PORT, reuse_port: bool = True) -> socket.s
     其余实例改绑临时端口、用单播查询工作。
     """
     sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-    sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
     sock.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
-    if reuse_port and hasattr(socket, "SO_REUSEPORT"):
-        try:
-            sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEPORT, 1)
-        except OSError:
-            pass
+    if reuse_port:
+        # 只有发现/扫描才共享端口；常驻客户端必须独占 7799，
+        # 否则多个条目会同时收到广播，内核把包分给错误的那一台。
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        if hasattr(socket, "SO_REUSEPORT"):
+            try:
+                sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEPORT, 1)
+            except OSError:
+                pass
     try:
         sock.bind(("0.0.0.0", bind_port))
     except OSError:
@@ -341,6 +344,9 @@ def probe_device(ip: str, timeout: float = 3.0, port: int = UDP_PORT) -> dict[st
                 continue
             except OSError:
                 break
+            if addr[0] != ip:
+                # 探测指定 IP 时，别被局域网里另一台热水器的广播冒充
+                continue
             kind, _token, payload = decode_frame(data)
             status = status_list(payload)
             fid = str(payload.get("fId") or "").strip()
@@ -527,22 +533,26 @@ class VanwardLocalClient:
     def _listen_loop(self) -> None:
         """收包主循环（后台线程），期间主动补查询."""
         next_poll = 0.0
-        while self._running and self._sock is not None:
-            now = time.time()
-            stale = (not self.last_seen) or (now - self.last_seen) >= LOCAL_POLL_INTERVAL
-            if stale and now >= next_poll:
-                self._send_frame(FRAME_QUERY, {"fId": self.fid, "Status": []})
-                next_poll = now + LOCAL_POLL_INTERVAL
-            try:
-                data, addr = self._sock.recvfrom(4096)
-            except socket.timeout:
-                continue
-            except OSError:
-                break
-            try:
-                self._handle_datagram(data, addr)
-            except Exception as err:  # noqa: BLE001 - 单帧异常不能停掉监听
-                _LOGGER.debug("处理本地报文失败：%s", err)
+        try:
+            while self._running and self._sock is not None:
+                now = time.time()
+                stale = (not self.last_seen) or (now - self.last_seen) >= LOCAL_POLL_INTERVAL
+                if stale and now >= next_poll:
+                    self._send_frame(FRAME_QUERY, {"fId": self.fid, "Status": []})
+                    next_poll = now + LOCAL_POLL_INTERVAL
+                try:
+                    data, addr = self._sock.recvfrom(4096)
+                except socket.timeout:
+                    continue
+                except OSError:
+                    break
+                try:
+                    self._handle_datagram(data, addr)
+                except Exception as err:  # noqa: BLE001 - 单帧异常不能停掉监听
+                    _LOGGER.debug("处理本地报文失败：%s", err)
+        finally:
+            # 异常退出时别让实体误以为本地通道仍然可用
+            self._running = False
 
     def _handle_datagram(self, data: bytes, addr: tuple[str, int]) -> None:
         """解析一帧：认领设备 -> 更新状态 -> 推给实体."""
@@ -554,7 +564,12 @@ class VanwardLocalClient:
 
         # 设备认领规则：知道 fId 就按 fId 匹配；不知道就按配置的 IP（云端模式）或首个广播认领
         if self.fid:
-            if fid and fid != self.fid:
+            if fid:
+                if fid != self.fid:
+                    return
+            elif self.device_ip and addr[0] != self.device_ip:
+                # 有些固件广播不带 fId，此时至少要求来源 IP 与已认领的一致，
+                # 不能让隔壁热水器的报文改掉本条的设备地址。
                 return
         elif fid:
             # 还不知道 fId 但配置了 IP：只认这个 IP，避免多台设备时串台
@@ -676,7 +691,7 @@ class VanwardLocalClient:
             _LOGGER.info("热水器处于关机态，先开机再下发")
             await self._async_send_short({SHORT_POWER: 1})
             await asyncio.sleep(LOCAL_POWER_ON_DELAY)
-            if self.status is not None:
+            if self.status is not None and IDX_POWER < len(self.status):
                 self.status[IDX_POWER] = 1
 
         return await self._async_send_short(updates)

@@ -17,6 +17,7 @@
 """
 from __future__ import annotations
 
+import ipaddress
 import logging
 import re
 import socket
@@ -201,8 +202,14 @@ async def _async_check_local(
 
     错误键为空表示通过；``invalid_ip`` 指字段错误，``local_no_response`` 指整体错误。
     """
+    ip = ip.strip()
     if not _IPV4_RE.match(ip):
         return fid, "invalid_ip", f"⚠️ {ip} 不是合法的 IPv4 地址（应形如 192.168.1.11）。"
+    try:
+        ipaddress.IPv4Address(ip)
+    except ValueError:
+        # 正则只保证「四段数字」，999.999.999.999 这类还要按八位组范围再校验
+        return fid, "invalid_ip", f"⚠️ {ip} 不是合法的 IPv4 地址（每段应为 0~255）。"
     try:
         probe = await hass.async_add_executor_job(probe_device, ip)
     except Exception as err:  # noqa: BLE001 - 探测失败按无应答处理
@@ -242,12 +249,19 @@ async def _async_validate_mqtt(hass: HomeAssistant, data: dict[str, Any]) -> Non
                 if rc == 0:
                     result["connected"] = True
                 else:
-                    result["error"] = f"连接返回码: {rc}"
+                    result["error"] = f"连接返回码: {rc}（0 成功 / 4 用户名密码错误 / 5 未授权）"
+
+            def on_disconnect(client, userdata, rc):
+                # 连接过程中被服务器断开时，别让界面空等 5 秒才报「未知连接错误」
+                if not result["connected"] and not result["error"]:
+                    result["error"] = f"连接被服务器断开（返回码 {rc}）"
 
             client.on_connect = on_connect
+            client.on_disconnect = on_disconnect
 
             username = str(data.get(CONF_USERNAME, "") or "").strip()
-            password = str(data.get(CONF_PASSWORD, "") or "").strip()
+            # 密码不能 strip：首尾空格也是密码的一部分
+            password = str(data.get(CONF_PASSWORD, "") or "")
             if username:
                 client.username_pw_set(username, password if password else None)
 
@@ -265,6 +279,8 @@ async def _async_validate_mqtt(hass: HomeAssistant, data: dict[str, Any]) -> Non
                 client.disconnect()
             except Exception:  # noqa: BLE001 - 断开失败不影响判断
                 pass
+            if not result["connected"] and not result["error"]:
+                result["error"] = "连接超时（5 秒内没有完成 MQTT 握手）"
         except socket.gaierror:
             result["error"] = "无法解析主机地址，请检查 IP 是否正确"
         except ConnectionRefusedError:
@@ -765,7 +781,7 @@ def _clamp(value: Any, low: int, high: int) -> int:
     """把用户填的下标 / 值收进合法区间，避免脏数据下发到云端."""
     try:
         number = int(value)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return low
     return max(low, min(high, number))
 

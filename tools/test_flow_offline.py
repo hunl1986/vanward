@@ -1,4 +1,4 @@
-"""离线自测：不连 HA / 不连网 / 不连设备，验证 v1.2.0 的整条流程.
+"""离线自测：不连 HA / 不连网 / 不连设备，验证 1.3.2 的整条流程.
 
 覆盖：
 1. 本地协议帧编解码（6 字节头 / 纯 JSON 两种）；
@@ -6,8 +6,10 @@
 3. 设备品类识别（热水器 / 油烟机 …）与下拉框文字；
 4. 四屏向导：登录 -> 全部设备 + 控制方式 -> 本地 IP -> MQTT -> 创建条目；
 5. 非热水器 + 本地控制的拦截、IP 格式校验、无应答拦截与「强制保存」；
-6. 本地客户端下发：关机态先开机、短数组内容、连发 3 次；
-7. 云端设备信息里的 IP 提取、云端状态里带 raw。
+6. 本地客户端下发：关机态先开机、短数组内容、连发 3 次、多设备防串台；
+7. 云端设备信息里的 IP 提取、云端状态里带 raw；
+8. 云端整包写状态、烟机短控制帧、非热水器电源映射；
+9. 信号按条目隔离、实体可用性、MQTT 主题按设备区分。
 """
 import asyncio
 import importlib.util
@@ -234,6 +236,7 @@ pkg = types.ModuleType("vw")
 pkg.__path__ = [str(ROOT)]
 sys.modules["vw"] = pkg
 mod("vw.mqtt_client", signal_state_update=lambda entry_id: f"state_{entry_id}",
+    signal_connection_update=lambda entry_id: f"conn_{entry_id}",
     signal_command_received=lambda entry_id: f"cmd_{entry_id}", MQTTClient=object)
 
 
@@ -586,6 +589,28 @@ async def client_tests():
     snooper._handle_datagram(other, ("192.168.1.11", 7799))
     check("5-13 自己的 IP 才认领", snooper.status is not None and snooper.fid == "f" * 32, snooper.fid)
 
+    # 已知 fId 但固件报文不带 fId：来源 IP 不是自己的，不能改设备地址
+    known = local.VanwardLocalClient(
+        FakeHass2(), device_ip="192.168.1.11", fid="a" * 32
+    )
+    known._dispatch = lambda state: None
+    known._publish_mqtt = lambda state: None
+    no_fid = local.encode_frame(
+        local.FRAME_STATUS, {"Status": [0, 1, 48, 42] + [0] * 43}, token=4
+    )
+    known._handle_datagram(no_fid, ("192.168.1.99", 7799))
+    check(
+        "5-14 已知 fId 时无 fId 报文不抢设备 IP",
+        known.status is None and known.device_ip == "192.168.1.11",
+        (known.status, known.device_ip),
+    )
+    known._handle_datagram(no_fid, ("192.168.1.11", 7799))
+    check(
+        "5-15 已知 fId 时自己 IP 的无 fId 报文仍接受",
+        known.status is not None and known.fid == "a" * 32,
+        (known.status, known.fid),
+    )
+
 
 # ================================================================ 6. 选项流程（配置按钮）
 class FakeEntry:
@@ -735,6 +760,8 @@ async def options_tests():
     await flow4.async_step_init({const.CONF_CONTROL_MODE: MODE_LOCAL})
     res = await flow4.async_step_local_ip({const.CONF_DEVICE_IP: "192.168.1", const.CONF_FID: "", "force": False})
     check("6-18 选项屏非法 IP 拦截", res["errors"].get(const.CONF_DEVICE_IP) == "invalid_ip", res["errors"])
+    res = await flow4.async_step_local_ip({const.CONF_DEVICE_IP: "999.999.999.999", const.CONF_FID: "", "force": False})
+    check("6-18b 每段超过 255 的 IP 也拦截", res["errors"].get(const.CONF_DEVICE_IP) == "invalid_ip", res["errors"])
     cf.probe_device = lambda ip, timeout=3.0: {"online": False, "fid": "", "status": [], "rtt": None}
     res = await flow4.async_step_local_ip({const.CONF_DEVICE_IP: "192.168.1.50", const.CONF_FID: "", "force": False})
     check("6-19 选项屏无应答拦截", res["errors"].get("base") == "local_no_response", res["errors"])
@@ -765,6 +792,8 @@ check("7-1 云端设备 IP 提取", device.get(const.CONF_DEVICE_IP) == "192.168
 cstate = ws.VanwardWSClient.parse_state([0, 1, 2, 42, 0, 0, 42, 0, 48] + [0] * 27)
 check("7-2 云端状态带 raw", cstate["raw"][3] == 42 and cstate["source"] == "cloud", cstate.get("raw"))
 check("7-3 云端状态带 online", cstate["online"] is True)
+cstate_off = ws.VanwardWSClient.parse_state([0] * 36, online=False)
+check("7-4 云端状态可标记离线", cstate_off["online"] is False, cstate_off["online"])
 
 # ================================================================ 8. 云端整包写状态（非热水器）
 class FakeWS:
@@ -835,6 +864,7 @@ class FakeHassService:
 
 class RecordingClient:
     def __init__(self):
+        self.connected = True
         self.written = []
         self.indexed = []
 
@@ -960,6 +990,10 @@ async def switch_tests():
     entity = switch_mod.VanwardCloudPowerSwitch(FakeHass3(), data)
     entity.async_write_ha_state = lambda: None
     check("10-1 电源开关默认状态未知", entity._attr_is_on is None, entity._attr_is_on)
+    check("10-1a 云端连接时实体可用", entity.available is True, entity.available)
+    ws_client.connected = False
+    check("10-1b 云端断开时实体不可用", entity.available is False, entity.available)
+    ws_client.connected = True
     entity._handle_state_update({"raw": [0, 1, 2]})
     check("10-2 从状态数组读出开机", entity._attr_is_on is True, entity._attr_is_on)
     entity._handle_state_update({"raw": [0, 0, 2]})
@@ -995,6 +1029,7 @@ async def switch_tests():
     entity3.async_write_ha_state = lambda: None
     await entity3.async_turn_on()
     check("10-9 云端未连接时不抛异常", entity3._attr_is_on is None, entity3._attr_is_on)
+    check("10-9a 云端客户端为空时实体不可用", entity3.available is False, entity3.available)
 
     # 烟机：10 项短控制帧（网页实测格式）
     hood_ws = object.__new__(ws.VanwardWSClient)
@@ -1031,9 +1066,32 @@ async def switch_tests():
         sent[-1],
     )
 
+    # 关机门禁：没显式开机时，其它功能必须先开机
+    before = len(sent)
+    ok = await hood_ws.async_set_range_hood(light=1)
+    check(
+        "10-13a 烟机关机时照明被拒",
+        ok is False and len(sent) == before,
+        (ok, len(sent), before),
+    )
+    ok = await hood_ws.async_set_range_hood(power=1)
+    check(
+        "10-13b 烟机关机时允许开机",
+        ok is True and sent[-1][0][0] == 1,
+        (ok, sent[-1] if sent else None),
+    )
+    hood_ws._read_status = [0, 1] + [0] * 25
+    ok = await hood_ws.async_set_range_hood(light=0)
+    check(
+        "10-13c 烟机开机时允许改照明",
+        ok is True and sent[-1][0][1] == 0,
+        (ok, sent[-1] if sent else None),
+    )
+
     # 烟机实体：电源走专用方法，照明/延时读 raw 下标
     class HoodClient:
         def __init__(self):
+            self.connected = True
             self.calls = []
 
         async def async_set_range_hood_power(self, on):
@@ -1069,6 +1127,10 @@ async def switch_tests():
     check("10-15 烟机照明从 raw[2] 回读", light._attr_is_on is True, light._attr_is_on)
     await light.async_turn_off()
     check("10-16 烟机照明发短控制帧", hood_client.calls[-1] == ("hood", {"light": 0}), hood_client.calls)
+    check("10-16a 烟机实体连接时可用", light.available is True, light.available)
+    hood_client.connected = False
+    check("10-16b 烟机实体断开时不可用", light.available is False, light.available)
+    hood_client.connected = True
 
 
 # ================================================================ 11. 多设备隔离 / 可用性 / MQTT 唯一 ID

@@ -52,7 +52,7 @@ from .const import (
     WS_PATH,
     WS_PORT,
 )
-from .mqtt_client import signal_state_update
+from .mqtt_client import signal_connection_update, signal_state_update
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -198,13 +198,18 @@ async def async_login(hass: HomeAssistant, mobile: str, password: str) -> dict[s
 async def async_auto_login(hass: HomeAssistant, uuid: str, token: str) -> dict[str, Any]:
     """用旧 token 换新 token（ws 连上后旧 token 会失效，重连前必须走这里）."""
     session = async_get_clientsession(hass)
-    async with session.post(
-        AUTO_LOGIN_URL,
-        data={"uuid": uuid, "token": token},
-        headers={"Accept": "application/json, text/plain, */*"},
-        timeout=_HTTP_TIMEOUT,
-    ) as response:
-        text = await response.text()
+    try:
+        async with session.post(
+            AUTO_LOGIN_URL,
+            data={"uuid": uuid, "token": token},
+            headers={"Accept": "application/json, text/plain, */*"},
+            timeout=_HTTP_TIMEOUT,
+        ) as response:
+            text = await response.text()
+    except (aiohttp.ClientError, asyncio.TimeoutError, OSError) as err:
+        # 续期失败不是致命错误：调用方会退回手机号 + 密码登录。
+        _LOGGER.debug("自动续期请求失败：%s", err)
+        return {}
     try:
         data = json.loads(text)
     except ValueError:
@@ -528,6 +533,15 @@ class VanwardWSClient:
         return signal_state_update(self._entry_id or self._device_id or "default")
 
     @property
+    def _connection_signal(self) -> str:
+        """本条目专属的连接状态信号."""
+        return signal_connection_update(self._entry_id or self._device_id or "default")
+
+    def _notify_connection(self) -> None:
+        """通知实体重算 available（连上 / 断开时调用）."""
+        async_dispatcher_send(self.hass, self._connection_signal)
+
+    @property
     def connected(self) -> bool:
         """ws 是否已连上."""
         return self._ws is not None and not self._ws.closed
@@ -607,6 +621,7 @@ class VanwardWSClient:
 
         ws = await _async_ws_connect(self.hass, self._domain)
         self._ws = ws
+        self._notify_connection()
         self._retry_delay = 10
         heartbeat: asyncio.Task | None = None
         try:
@@ -626,6 +641,8 @@ class VanwardWSClient:
                 heartbeat.cancel()
             await self._async_close()
             self._online = False
+            self._dispatch_state()
+            self._notify_connection()
 
     async def _async_heartbeat(self, ws: aiohttp.ClientWebSocketResponse) -> None:
         """定时发心跳，断了自己退出让主循环重连."""
@@ -650,6 +667,12 @@ class VanwardWSClient:
         """处理收到的一帧."""
         opcode, payload, text = unpack_frame(raw)
         if opcode == OP_LOGIN:
+            if isinstance(payload, dict) and payload.get("Code") not in (0, None):
+                # 有些服务端版本把 token 失效放在 JSON 的 Code 里，而不是纯文本
+                message = str(payload.get("Message") or payload.get("message") or payload.get("Code"))
+                _LOGGER.error("万和云登录被拒绝：%s（刷新 token 后重连）", message)
+                self.hass.async_create_task(self._async_close())
+                return
             for item in _extract_device_items(payload):
                 device = normalize_device(item)
                 if device[CONF_DEVICE_ID] != self._device_id:
@@ -693,7 +716,7 @@ class VanwardWSClient:
         """保存读状态 -> 换算写状态 -> 推给实体."""
         try:
             self._read_status = [int(value) for value in status]
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, OverflowError):
             _LOGGER.warning("设备状态里有非数字，整帧已忽略：%s", status[:20])
             return
         self._write_status = self._build_write_status(self._read_status)
@@ -724,12 +747,12 @@ class VanwardWSClient:
         """把状态换算成实体用的字典，通过 dispatcher 发给各平台."""
         if self._read_status is None:
             return
-        state = self.parse_state(self._read_status)
+        state = self.parse_state(self._read_status, online=self._online)
         self._last_state = state
         async_dispatcher_send(self.hass, self._signal, state)
 
     @staticmethod
-    def parse_state(read: list[int]) -> dict[str, Any]:
+    def parse_state(read: list[int], online: bool = True) -> dict[str, Any]:
         """读状态 -> 实体状态字典（键名与 UDP 通道一致）."""
 
         def idx(index: int) -> int:
@@ -753,7 +776,7 @@ class VanwardWSClient:
             # 非热水器设备只靠这几个通用键展示云端内容
             "raw": list(read),
             "source": "cloud",
-            "online": True,
+            "online": bool(online),
         }
 
     # -------------------------------------------------------------- 控制
@@ -808,6 +831,11 @@ class VanwardWSClient:
         if index < 0 or index >= len(self._write_status):
             _LOGGER.warning("状态下标 %s 超出设备状态长度 %s，已忽略", index, len(self._write_status))
             return False
+        try:
+            number = int(value)
+        except (TypeError, ValueError, OverflowError):
+            _LOGGER.warning("状态值不是整数：%s，已忽略", value)
+            return False
         ws = self._ws
         if ws is None or ws.closed:
             _LOGGER.warning("万和云未连接，指令已忽略")
@@ -815,7 +843,7 @@ class VanwardWSClient:
 
         async with self._send_lock:
             new_status = list(self._write_status)
-            new_status[index] = int(value)
+            new_status[index] = number
             mirror = _MIRROR.get(index)
             payload = {
                 "Status": new_status,
@@ -832,8 +860,12 @@ class VanwardWSClient:
                 return False
             # 只有发送成功才改缓存，失败时保持原状态等重试
             self._write_status = new_status
-            if mirror is not None and self._read_status is not None:
-                self._read_status[mirror] = int(value)
+            if (
+                mirror is not None
+                and self._read_status is not None
+                and mirror < len(self._read_status)
+            ):
+                self._read_status[mirror] = number
 
         # 触发一次的标记用完就清掉，避免下次改温度又触发一次巡航
         if index == 9:
@@ -852,7 +884,7 @@ class VanwardWSClient:
             return False
         try:
             numbers = [int(value) for value in values]
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, OverflowError):
             _LOGGER.warning("状态数组里有非数字，已忽略：%s", values)
             return False
         if not numbers:
@@ -901,7 +933,7 @@ class VanwardWSClient:
             if index < len(read):
                 try:
                     return int(read[index])
-                except (TypeError, ValueError):
+                except (TypeError, ValueError, OverflowError):
                     return default
             return default
 
@@ -931,9 +963,22 @@ class VanwardWSClient:
         if self._read_status is None:
             _LOGGER.warning("还没收到烟机状态，控制指令已忽略；等一次状态推送后重试")
             return False
-        if int(changes.get("power") or 1) != 1 and not self._range_hood_power_on():
-            _LOGGER.warning("烟机已关闭，请先打开电源再操作其它功能")
-            return False
+        power_cmd = changes.get("power")
+        if power_cmd is None:
+            # 没有显式带电源字段：只有烟机已经开机才允许改其它功能
+            if not self._range_hood_power_on():
+                _LOGGER.warning("烟机已关闭，请先打开电源再操作其它功能")
+                return False
+        else:
+            try:
+                requested_power = int(power_cmd)
+            except (TypeError, ValueError, OverflowError):
+                _LOGGER.warning("烟机电源字段不是整数：%s，已忽略", power_cmd)
+                return False
+            if requested_power != 1 and not self._range_hood_power_on():
+                # 显式要求关机时，已经关机就无需再下发
+                _LOGGER.warning("烟机已关闭，关机指令已忽略")
+                return False
         return await self._async_send_update(
             self.range_hood_command(**changes), update_cache=False
         )
@@ -945,7 +990,7 @@ class VanwardWSClient:
             return False
         try:
             return bool(int(read[1]))
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, OverflowError):
             return False
 
     async def async_set_range_hood_power(self, on: bool) -> bool:
@@ -965,7 +1010,7 @@ class VanwardWSClient:
         try:
             index = int(index)
             value = int(value)
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, OverflowError):
             return False
         if index < 0 or index > 63:
             _LOGGER.warning("状态下标 %s 超出范围（0~63），已忽略", index)

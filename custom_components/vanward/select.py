@@ -26,7 +26,7 @@ from .const import (
     RANGE_HOOD_SPEEDS,
     is_range_hood,
 )
-from .mqtt_client import signal_state_update
+from .mqtt_client import signal_connection_update, signal_state_update
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -87,6 +87,15 @@ class VanwardBathModeSelect(SelectEntity):
         self._attr_device_info = device_info
         self._attr_current_option = None
 
+    @property
+    def available(self) -> bool:
+        """本地看 UDP 监听，云端看 websocket 连接."""
+        if self._local_mode:
+            return self.local_client is not None and self.local_client.available
+        if self.ws_client is not None:
+            return self.ws_client.connected
+        return True
+
     async def async_added_to_hass(self) -> None:
         """Subscribe to state updates."""
         await super().async_added_to_hass()
@@ -95,6 +104,18 @@ class VanwardBathModeSelect(SelectEntity):
                 self.hass, signal_state_update(self._entry_id), self._handle_state_update
             )
         )
+        self.async_on_remove(
+            async_dispatcher_connect(
+                self.hass,
+                signal_connection_update(self._entry_id),
+                self._handle_connection_update,
+            )
+        )
+
+    @callback
+    def _handle_connection_update(self) -> None:
+        """连接变化时刷新可用性."""
+        self.async_write_ha_state()
 
     @callback
     def _handle_state_update(self, state: dict) -> None:
@@ -136,6 +157,11 @@ class _VanwardRangeHoodSelectBase(SelectEntity):
         self._attr_device_info = data["device_info"]
         self._attr_current_option = None
 
+    @property
+    def available(self) -> bool:
+        """云端连接断开时置为不可用."""
+        return self.ws_client is not None and self.ws_client.connected
+
     async def async_added_to_hass(self) -> None:
         """Subscribe to state updates."""
         await super().async_added_to_hass()
@@ -144,6 +170,18 @@ class _VanwardRangeHoodSelectBase(SelectEntity):
                 self.hass, signal_state_update(self._entry_id), self._handle_state_update
             )
         )
+        self.async_on_remove(
+            async_dispatcher_connect(
+                self.hass,
+                signal_connection_update(self._entry_id),
+                self._handle_connection_update,
+            )
+        )
+
+    @callback
+    def _handle_connection_update(self) -> None:
+        """云端连接变化时刷新可用性."""
+        self.async_write_ha_state()
 
     def _raw_value(self, state: dict) -> int | None:
         raw = state.get("raw")
@@ -151,7 +189,7 @@ class _VanwardRangeHoodSelectBase(SelectEntity):
             return None
         try:
             return int(raw[self._index])
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, OverflowError):
             return None
 
     async def _async_send(self, **changes: int) -> bool:

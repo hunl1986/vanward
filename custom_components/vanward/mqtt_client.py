@@ -21,6 +21,11 @@ def signal_state_update(entry_id: str) -> str:
     return f"{DOMAIN}_state_update_{entry_id}"
 
 
+def signal_connection_update(entry_id: str) -> str:
+    """某条配置条目的云端连接状态信号，用于刷新实体可用性."""
+    return f"{DOMAIN}_connection_update_{entry_id}"
+
+
 def signal_command_received(entry_id: str) -> str:
     """某条配置条目的 MQTT 命令信号."""
     return f"{DOMAIN}_command_received_{entry_id}"
@@ -88,7 +93,8 @@ class MQTTClient:
             self._client.reconnect_delay_set(min_delay=1, max_delay=30)
 
             username = self.username.strip() if self.username else ""
-            password = self.password.strip() if self.password else ""
+            # 密码不能 strip：首尾空格也是密码的一部分
+            password = self.password or ""
             if username:
                 self._client.username_pw_set(username, password if password else None)
 

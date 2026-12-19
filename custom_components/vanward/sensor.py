@@ -460,7 +460,16 @@ class VanwardCloudStatusSensor(SensorEntity):
         raw = state.get("raw")
         if not isinstance(raw, list):
             return
-        self._raw = [int(value) for value in raw if isinstance(value, (int, float))]
+        values: list[int] = []
+        for value in raw:
+            if not isinstance(value, (int, float)):
+                continue
+            try:
+                values.append(int(value))
+            except (ValueError, OverflowError):
+                # NaN / inf 之类的异常数值按 0 展示，别让传感器整个报错
+                values.append(0)
+        self._raw = values
         self._online = bool(state.get("online", True))
         self._attr_native_value = "在线" if self._online else "离线"
         self.async_write_ha_state()
