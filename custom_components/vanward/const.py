@@ -3,7 +3,7 @@ from __future__ import annotations
 
 from typing import Final
 
-DOMAIN: Final = "vanward_water_heater"
+DOMAIN: Final = "vanward"
 
 # ---------------------------------------------------------------- 云端接口
 # 账号登录（手机号 + 明文密码）

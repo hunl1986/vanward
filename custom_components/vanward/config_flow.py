@@ -664,7 +664,7 @@ class VanwardOptionsFlow(config_entries.OptionsFlow):
                 "heaters_only": "" if is_wh else "\n这台设备不是热水器，只能使用云端控制。",
                 "power_help": ""
                 if is_wh
-                else "\n\n云端控制这些设备靠「整包状态回传」：下面填写电源在状态数组里的下标和开 / 关值（默认下标 1，开 1，关 0）。\n其它功能（风量、照明等）可用服务 vanward_water_heater.set_status 按下标下发，先用「云端状态」传感器看 status_N 判断含义。",
+                else "\n\n云端控制这些设备靠「整包状态回传」：下面填写电源在状态数组里的下标和开 / 关值（默认下标 1，开 1，关 0）。\n其它功能（风量、照明等）可用服务 vanward.set_status 按下标下发，先用「云端状态」传感器看 status_N 判断含义。",
             },
         )
 

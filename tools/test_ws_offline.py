@@ -6,7 +6,7 @@ import sys
 import types
 from pathlib import Path
 
-ROOT = Path(r"G:\智能家居集成\万和热水器集成\custom_components\vanward_water_heater")
+ROOT = Path(r"G:\智能家居集成\万和集成\custom_components\vanward")
 
 def mod(name, **attrs):
     m = types.ModuleType(name)

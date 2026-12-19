@@ -32,7 +32,7 @@
 - **状态**：开关状态、设定温度、当前水温、进水温度、巡航状态、实时产水、总耗水量、实时耗气、总耗气量、风机转速、控制通道
 - **快捷按钮**：`温度设置38度` / `温度设置42度`（加热中才生效）
 - **多设备**：同一账号下每台设备单独添加，实体互不冲突
-- **非热水器设备**：油烟机、灶具等也能接入——烟机已实测支持电源 / 照明 / 延时关机 / 烟机模式 / 1~6 档风速；其它品类提供「云端状态」实体、「云端电源」开关和 `vanward_water_heater.set_status` 通用下发
+- **非热水器设备**：油烟机、灶具等也能接入——烟机已实测支持电源 / 照明 / 延时关机 / 烟机模式 / 1~6 档风速；其它品类提供「云端状态」实体、「云端电源」开关和 `vanward.set_status` 通用下发
 - **MQTT**：可选，开启后状态同步到 MQTT 主题并自动发现实体
 
 ## 安装
@@ -45,7 +45,7 @@
 
 ### 方式二：手动
 
-把 `custom_components/vanward_water_heater` 整个目录复制到 HA 配置目录下的 `custom_components/`，重启 Home Assistant。
+把 `custom_components/vanward` 整个目录复制到 HA 配置目录下的 `custom_components/`，重启 Home Assistant。
 
 ## 添加集成：四屏向导（按设备动态跳屏）
 
@@ -223,10 +223,10 @@
 **其它非热水器品类**（灶具、净水器、洗碗机等）：公开资料没有字段表，集成不硬猜多个字段，提供两层通用控制：
 
 1. **云端电源开关**：只改一个下标。默认下标 1（开 1 / 关 0）；如果不对，到集成条目 **配置** 里改「电源下标 / 开值 / 关值」，改完自动重载。
-2. **通用服务** `vanward_water_heater.set_status`：把任意下标改成任意值，用来接风量、照明等功能。
+2. **通用服务** `vanward.set_status`：把任意下标改成任意值，用来接风量、照明等功能。
 
 ```yaml
-service: vanward_water_heater.set_status
+service: vanward.set_status
 data:
   entry_id: 你的条目ID      # 或 device_id: 万和设备号
   index: 3                  # 要改的项（0~63）
@@ -236,7 +236,7 @@ data:
 也可以直接给整包数组（优先级高于 `index` / `value`，长度需与设备一致）：
 
 ```yaml
-service: vanward_water_heater.set_status
+service: vanward.set_status
 data:
   device_id: "100000000001"
   status: [0, 1, 0, 2, 0]
@@ -322,11 +322,11 @@ ws 连上后旧 token 立即失效，重连前先用 `/api/user/autoLogin` 换�
 | 添加第二台时第 3 屏扫不到广播 | 7799 已被第一台占用，属正常现象：直接手填 IP（会单播探测 3 次），或让集成用云端设备信息里的 IP 探测 |
 | 云端控制切卫浴模式没反应 | 云端写的是模式位（写状态下标 1），不同机型未必一致；本地控制走短数组下标 6，可靠得多 |
 | 设备显示离线 / 状态不刷新 | 设备断网；云端 ws 每 45 秒心跳，重连后状态自动回来 |
-| 开关点了没反应 | 日志搜 `vanward_water_heater`：`万和云未连接` = 还没登录成功；`还没收到设备状态` = 首包未到，等几秒 |
+| 开关点了没反应 | 日志搜 `vanward`：`万和云未连接` = 还没登录成功；`还没收到设备状态` = 首包未到，等几秒 |
 | 云端模式下没有当前水温 | 云端 `Status` 里没有出水温度，需要在同一局域网靠 UDP 广播补充；否则只显示设定温度 |
 | MQTT 屏连不上 | 换 IP 试 `127.0.0.1`；确认 broker 端口（默认 1883）和账号密码；不确定就留空跳过 |
 | MQTT 同时接多台 | 已完整支持：发现配置的唯一 ID、发现主题、状态主题、命令主题都带 `DeviceId` 尾号，各台互不覆盖 |
-| 油烟机等设备怎么控制 | 烟机（CXW 系列）有电源 / 照明 / 延时关机 / 模式 / 风速实体；其它品类有「云端电源」开关（下标可在配置里改），其它功能用 `vanward_water_heater.set_status` 按下标下发，先看「云端状态」的 `status_N` 判断含义 |
+| 油烟机等设备怎么控制 | 烟机（CXW 系列）有电源 / 照明 / 延时关机 / 模式 / 风速实体；其它品类有「云端电源」开关（下标可在配置里改），其它功能用 `vanward.set_status` 按下标下发，先看「云端状态」的 `status_N` 判断含义 |
 
 ## 从旧版本升级
 
@@ -338,7 +338,7 @@ ws 连上后旧 token 立即失效，重连前先用 `/api/user/autoLogin` 换�
 ## 文件结构
 
 ```
-custom_components/vanward_water_heater/
+custom_components/vanward/
 ├── __init__.py          # 入口：按控制方式装配 MQTT / 本地 UDP / 云端 ws
 ├── config_flow.py       # 四屏向导 + 选项流程（条目「配置」按钮切云端/本地）
 ├── vanward_local.py     # 本地 UDP 7799：帧编解码、广播发现、控制下发
@@ -353,7 +353,7 @@ custom_components/vanward_water_heater/
 ├── const.py             # 接口地址、操作码、配置键、主题、控制方式
 ├── vanward_payload.py   # 旧版 voiceControl 指令集（仅老条目兜底）
 ├── vanward_cloud.py     # 旧版 HTTP 控制通道（仅老条目兜底）
-├── services.yaml        # 通用云端写状态服务 vanward_water_heater.set_status 的字段说明
+├── services.yaml        # 通用云端写状态服务 vanward.set_status 的字段说明
 ├── manifest.json
 ├── strings.json         # 翻译基准（英文）
 └── translations/

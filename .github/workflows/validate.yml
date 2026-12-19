@@ -37,4 +37,4 @@ jobs:
         with:
           python-version: "3.13"
       - name: compileall
-        run: python -m compileall -q custom_components/vanward_water_heater
+        run: python -m compileall -q custom_components/vanward

@@ -9,6 +9,6 @@
 
 ## Links
 
-Link to current release: https://github.com/hunl1986/vanward/releases/tag/v1.1.0
-Link to successful HACS action (without the `ignore` key): https://github.com/hunl1986/vanward/actions/runs/48609424955/job/149377357777
-Link to successful hassfest action (if integration): https://github.com/hunl1986/vanward/actions/runs/48609424955/job/149377357454
+Link to current release: https://github.com/hunl1986/vanward/releases/tag/v1.3.2
+Link to successful HACS action (without the `ignore` key): https://github.com/hunl1986/vanward/actions/runs/50516784765/job/155872971106
+Link to successful hassfest action (if integration): https://github.com/hunl1986/vanward/actions/runs/50516784765/job/155872971014

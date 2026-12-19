@@ -1,5 +1,5 @@
 {
-  "domain": "vanward_water_heater",
+  "domain": "vanward",
   "name": "万和",
   "codeowners": ["@hunl1986"],
   "config_flow": true,

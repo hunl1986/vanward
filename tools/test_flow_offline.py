@@ -17,7 +17,7 @@ import time
 import types
 from pathlib import Path
 
-ROOT = Path(r"G:\智能家居集成\万和热水器集成\custom_components\vanward_water_heater")
+ROOT = Path(r"G:\智能家居集成\万和集成\custom_components\vanward")
 PASS, FAIL = [], []
 PWD = "password"  # homeassistant.const.CONF_PASSWORD 的字面量
 
