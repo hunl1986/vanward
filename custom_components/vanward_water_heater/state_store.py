@@ -2,7 +2,7 @@
 
 状态来源（只读，不改变 UDP / MQTT 的原有处理逻辑）：
 
-* UDP 报文解析后派发的 SIGNAL_STATE_UPDATE（"switch": "打开" / "关闭"）；
+* UDP 报文解析后派发的 状态信号（"switch": "打开" / "关闭"）；
 * MQTT 的开关状态主题回显（heat / off，带 retain，重连后也能拿到最后一次状态）；
 * 用户在 HA 里切换气候实体的模式时，由 climate.py 主动告知（乐观更新）。
 """
@@ -41,11 +41,10 @@ class VanwardStateStore:
             self._is_on = False
 
     def handle_command(self, command: dict[str, Any]) -> None:
-        """处理 MQTT 模式主题回显（heat / off）."""
-        from .const import TOPIC_MODE_CMD
+        """处理本设备 MQTT 模式主题回显（heat / off）.
 
-        if command.get("topic") != TOPIC_MODE_CMD:
-            return
+        命令信号已按配置条目隔离，这里不必再按主题过滤。
+        """
         payload = str(command.get("payload", "")).strip().lower()
         if payload == "heat":
             self._is_on = True

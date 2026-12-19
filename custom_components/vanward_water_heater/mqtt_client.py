@@ -15,8 +15,15 @@ from . import DOMAIN
 
 _LOGGER = logging.getLogger(__name__)
 
-SIGNAL_STATE_UPDATE = f"{DOMAIN}_state_update"
-SIGNAL_COMMAND_RECEIVED = f"{DOMAIN}_command_received"
+
+def signal_state_update(entry_id: str) -> str:
+    """某条配置条目的状态信号（必须带 entry_id，多台设备互不覆盖）."""
+    return f"{DOMAIN}_state_update_{entry_id}"
+
+
+def signal_command_received(entry_id: str) -> str:
+    """某条配置条目的 MQTT 命令信号."""
+    return f"{DOMAIN}_command_received_{entry_id}"
 
 
 class MQTTClient:
@@ -29,6 +36,8 @@ class MQTTClient:
         port: int,
         username: str = "",
         password: str = "",
+        entry_id: str = "",
+        topics: dict[str, str] | None = None,
     ) -> None:
         """Initialize MQTT client."""
         self.hass = hass
@@ -36,6 +45,8 @@ class MQTTClient:
         self.port = port
         self.username = username
         self.password = password
+        self.entry_id = entry_id
+        self.topics = dict(topics or {})
         self._client: mqtt.Client | None = None
         self._connected = False
         self._lock = threading.Lock()
@@ -75,13 +86,16 @@ class MQTTClient:
             self._client.connect_async(self.host, self.port, keepalive=60)
             self._client.loop_start()
 
-            # 预先添加订阅主题
-            default_topics = [
-                "homeassistant/climate/wanghe/set",
-                "homeassistant/climate/wanghe_heat/set",
-                "homeassistant/switch/wanghe_switch_38/set",
-                "homeassistant/switch/wanghe_switch_42/set",
-            ]
+            # 预先添加订阅主题：只订阅本设备自己的命令主题（多台互不干扰）
+            if self.topics:
+                default_topics = [
+                    self.topics["temp_cmd"],
+                    self.topics["mode_cmd"],
+                    self.topics["switch_38"],
+                    self.topics["switch_42"],
+                ]
+            else:
+                default_topics = []
             for topic in default_topics:
                 if topic not in self._callbacks:
                     self._callbacks[topic] = []
@@ -168,7 +182,7 @@ class MQTTClient:
             self.hass.loop.call_soon_threadsafe(
                 async_dispatcher_send,
                 self.hass,
-                SIGNAL_COMMAND_RECEIVED,
+                signal_command_received(self.entry_id or "default"),
                 {"topic": topic, "payload": payload}
             )
 

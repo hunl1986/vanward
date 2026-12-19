@@ -9,24 +9,36 @@
             "invalid_auth": "Vanward account login failed: {error_msg}",
             "cannot_connect": "Cannot reach Vanward cloud: {error_msg}",
             "no_device": "No device found on this Vanward account: {error_msg}",
-            "no_water_heater": "No water heater found: {error_msg}",
             "mqtt_cannot_connect": "Cannot connect to the MQTT broker: {error_msg}",
+            "local_water_heater_only": "Local control is only available for water heaters. Pick cloud control for this device.",
+            "invalid_ip": "Invalid IPv4 address, e.g. 192.168.1.11",
+            "local_no_response": "The water heater did not answer on port 7799. Check that the wired controller is bound and that Home Assistant is on the same network. Tick 'save anyway' to continue.",
             "unknown": "Unexpected error: {error_msg}"
         },
         "step": {
             "user": {
                 "title": "Vanward account login",
-                "description": "Enter the mobile number and password of the Vanward smart app. All devices on the account are listed after a successful login.\n\nThis is your Vanward account, not the MQTT broker.",
+                "description": "Enter the mobile number and password of the Vanward smart app. All devices on the account are listed after a successful login.\n\nThis is your Vanward account, not the MQTT broker.{error_msg}",
                 "data": {
                     "mobile": "Mobile number",
                     "password": "Password"
                 }
             },
             "device": {
-                "title": "Select device",
-                "description": "Found {count} water heater(s) on account {account}.\nEach entry shows: alias | device type | model | online state | device id tail.\n\nPick the device to add manually, then the MQTT step follows.\n(Only water heaters are listed; range hoods and other devices are hidden.)",
+                "title": "Select device and control channel",
+                "description": "Account {account}: {count} device(s), {heaters} of them water heater(s).\nEach entry shows: alias | type | model | online state | device id tail.\n\nPick the device manually, then choose how it should be controlled at the bottom:\n• Cloud: over the Vanward cloud, works remotely.\n• Local: over LAN UDP 7799, needs a bound wired controller, faster (about 0.5 s).\nNon-water-heater devices only support cloud control.",
                 "data": {
-                    "device_id": "Device"
+                    "device_id": "Device",
+                    "control_mode": "Control channel"
+                }
+            },
+            "local_ip": {
+                "title": "Local control · water heater IP",
+                "description": "Selected device: {device}\n\n{found}\n\nConfirm the water heater IP (not the wired controller IP). Leave fId empty to learn it automatically from the broadcast.",
+                "data": {
+                    "device_ip": "Water heater IP",
+                    "fid": "fId (optional)",
+                    "force": "Save anyway if no response"
                 }
             },
             "mqtt": {
@@ -40,6 +52,35 @@
                     "name": "Name"
                 }
             }
+        }
+    },
+    "options": {
+        "step": {
+            "init": {
+                "title": "Control channel",
+                "description": "Device: {device}\nCurrent channel: {current} (local IP: {ip})\n\nCloud: over the Vanward cloud, works remotely, refreshes in about 1 s.\nLocal: over LAN UDP 7799, responds in about 0.5 s, requires a bound wired controller.{heaters_only}{power_help}",
+                "data": {
+                    "control_mode": "Control channel",
+                    "power_index": "Power index in the status array",
+                    "power_on_value": "Value when on",
+                    "power_off_value": "Value when off"
+                }
+            },
+            "local_ip": {
+                "title": "Local control · confirm water heater IP",
+                "description": "Device: {device}\n\n{found}\n\nSubmit to apply; the integration reloads with the new channel right away.",
+                "data": {
+                    "device_ip": "Water heater IP",
+                    "fid": "fId (optional)",
+                    "force": "Save anyway if no response"
+                }
+            }
+        },
+        "error": {
+            "local_water_heater_only": "Local control is only available for water heaters. Pick cloud control for this device.",
+            "invalid_ip": "Invalid IPv4 address, e.g. 192.168.1.11",
+            "local_no_response": "The water heater did not answer on port 7799. Check that the wired controller is bound and that Home Assistant is on the same network. Tick 'save anyway' to continue.",
+            "unknown": "Unexpected error, check the Home Assistant log"
         }
     },
     "entity": {
@@ -70,6 +111,59 @@
             },
             "zhql": {
                 "name": "Total gas usage"
+            },
+            "fanspeed": {
+                "name": "Fan speed"
+            },
+            "channel": {
+                "name": "Control channel"
+            },
+            "cloud_status": {
+                "name": "Cloud status"
+            }
+        },
+        "select": {
+            "bath_mode": {
+                "name": "Bath mode"
+            }
+        },
+        "switch": {
+            "single_cruise": {
+                "name": "Single circulation"
+            },
+            "boost": {
+                "name": "Water boost"
+            },
+            "cloud_power": {
+                "name": "Cloud power"
+            }
+        }
+    },
+    "services": {
+        "set_status": {
+            "name": "Set cloud status",
+            "description": "Write one status index, or a whole status array, back to the Vanward cloud (for non-water-heater devices such as hoods).",
+            "fields": {
+                "entry_id": {
+                    "name": "Config entry ID",
+                    "description": "Target a single config entry. When neither this nor device_id is set, only non-water-heater devices are written."
+                },
+                "device_id": {
+                    "name": "Device ID",
+                    "description": "Target a device by its Vanward device id."
+                },
+                "index": {
+                    "name": "Status index",
+                    "description": "Index in the status array to change (0-63)."
+                },
+                "value": {
+                    "name": "Value",
+                    "description": "New value for that index."
+                },
+                "status": {
+                    "name": "Whole status array",
+                    "description": "Send this full array as-is (takes precedence over index/value)."
+                }
             }
         }
     }

@@ -13,6 +13,7 @@ from homeassistant.core import HomeAssistant
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 
 from . import DOMAIN, entity_unique_id
+from .const import CONTROL_MODE_LOCAL
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -32,12 +33,14 @@ async def async_setup_entry(
             VanwardPresetButton(
                 hass,
                 data["ws_client"],
+                data["local_client"],
                 data["cloud_client"],
                 data["state_store"],
                 data["device_info"],
                 data["entry_data"],
                 entry.entry_id,
                 temperature,
+                data["control_mode"],
             )
             for temperature in PRESET_TEMPERATURES
         ]
@@ -55,20 +58,24 @@ class VanwardPresetButton(ButtonEntity):
         self,
         hass,
         ws_client,
+        local_client,
         cloud_client,
         state_store,
         device_info,
         entry_data,
         entry_id: str,
         temperature: str,
+        control_mode: str = "cloud",
     ) -> None:
         """Initialize preset button."""
         self.hass = hass
         self.ws_client = ws_client
+        self.local_client = local_client
         self.cloud_client = cloud_client
         self.state_store = state_store
         self._entry_id = entry_id
         self._temperature = temperature
+        self._local_mode = control_mode == CONTROL_MODE_LOCAL
         self._attr_unique_id = entity_unique_id(entry_data, f"button_{temperature}")
         self._attr_name = f"温度设置{temperature}度"
         self._attr_device_info = device_info
@@ -83,7 +90,10 @@ class VanwardPresetButton(ButtonEntity):
             return
 
         temperature = int(self._temperature)
-        if self.ws_client is not None:
+        if self._local_mode:
+            if self.local_client is not None:
+                await self.local_client.async_set_temperature(temperature)
+        elif self.ws_client is not None:
             await self.ws_client.async_set_temperature(temperature)
         else:
             self.cloud_client.send_temperature(temperature)

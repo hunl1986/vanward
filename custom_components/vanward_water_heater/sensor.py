@@ -1,4 +1,9 @@
-"""Sensor platform for Vanward Water Heater."""
+"""Sensor platform for Vanward Water Heater.
+
+热水器：开关 / 设定温度 / 出水温度 / 进水温度 / 巡航 / 流量 / 耗水耗气 / 风机 / 通道。
+其它设备（油烟机、灶具 …）：一个「云端状态」传感器，把云端 Status 数组
+按下标拆成属性，方便对照 App 继续逆向。
+"""
 from __future__ import annotations
 
 import logging
@@ -15,7 +20,8 @@ from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from homeassistant.helpers.dispatcher import async_dispatcher_connect
 
 from . import DOMAIN, entity_unique_id
-from .mqtt_client import SIGNAL_STATE_UPDATE
+from .const import CONF_ALIAS, CONF_DEVICE_TYPE, CONF_DEVICE_IP, CONF_FID, CONF_MODEL, CONTROL_MODE_LOCAL
+from .mqtt_client import signal_state_update
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -27,8 +33,21 @@ async def async_setup_entry(
     entry: ConfigEntry,
     async_add_entities: AddEntitiesCallback,
 ) -> None:
-    """Set up Vanward Water Heater sensors."""
+    """Set up sensors，按设备品类分流."""
     data = hass.data[DOMAIN][entry.entry_id]
+    if not data.get("is_water_heater", True):
+        async_add_entities(
+            [
+                VanwardCloudStatusSensor(
+                    hass,
+                    entry.entry_id,
+                    data["device_info"],
+                    data["entry_data"],
+                )
+            ]
+        )
+        return
+
     args = (hass, entry.entry_id, data["device_info"], data["entry_data"])
     async_add_entities(
         [
@@ -41,6 +60,8 @@ async def async_setup_entry(
             VanwardTotalWaterSensor(*args),
             VanwardRealTimeGasSensor(*args),
             VanwardTotalGasSensor(*args),
+            VanwardFanSensor(*args),
+            VanwardChannelSensor(*args, control_mode=data["control_mode"]),
         ]
     )
 
@@ -64,7 +85,7 @@ class VanwardBaseSensor(SensorEntity):
         await super().async_added_to_hass()
         self.async_on_remove(
             async_dispatcher_connect(
-                self.hass, SIGNAL_STATE_UPDATE, self._handle_state_update
+                self.hass, signal_state_update(self._entry_id), self._handle_state_update
             )
         )
 
@@ -127,7 +148,7 @@ class VanwardCurrentTempSensor(VanwardBaseSensor):
 
     @callback
     def _handle_state_update(self, state: dict) -> None:
-        if "current_temp" in state:
+        if state.get("current_temp") is not None:
             self._attr_native_value = float(state["current_temp"])
             self.async_write_ha_state()
 
@@ -147,7 +168,7 @@ class VanwardInletTempSensor(VanwardBaseSensor):
 
     @callback
     def _handle_state_update(self, state: dict) -> None:
-        if "inlet_temp" in state:
+        if state.get("inlet_temp") is not None:
             self._attr_native_value = float(state["inlet_temp"])
             self.async_write_ha_state()
 
@@ -225,7 +246,7 @@ class VanwardRealTimeGasSensor(VanwardBaseSensor):
 
     @callback
     def _handle_state_update(self, state: dict) -> None:
-        if "real_time_gas" in state:
+        if state.get("real_time_gas") is not None:
             self._attr_native_value = state["real_time_gas"]
             self.async_write_ha_state()
 
@@ -248,3 +269,111 @@ class VanwardTotalGasSensor(VanwardBaseSensor):
         if "total_gas" in state:
             self._attr_native_value = state["total_gas"]
             self.async_write_ha_state()
+
+
+class VanwardFanSensor(VanwardBaseSensor):
+    """风机转速（本地协议 idx15）."""
+
+    _attr_name = "风机转速"
+    _attr_icon = "mdi:fan"
+    _attr_native_unit_of_measurement = "RPM"
+    _attr_state_class = SensorStateClass.MEASUREMENT
+    SUFFIX = "fanspeed"
+
+    def __init__(self, *args):
+        super().__init__(*args)
+        self._attr_native_value = None
+
+    @callback
+    def _handle_state_update(self, state: dict) -> None:
+        if state.get("fan_rpm") is not None:
+            self._attr_native_value = state["fan_rpm"]
+            self.async_write_ha_state()
+
+
+class VanwardChannelSensor(VanwardBaseSensor):
+    """控制通道诊断（本地 / 云端）."""
+
+    _attr_name = "控制通道"
+    _attr_icon = "mdi:lan-connect"
+    SUFFIX = "channel"
+
+    def __init__(self, *args, control_mode: str = "cloud"):
+        """Initialize."""
+        super().__init__(*args)
+        self._local_mode = control_mode == CONTROL_MODE_LOCAL
+        self._attr_native_value = "本地控制" if self._local_mode else "云端控制"
+        entry_data = args[3] if len(args) > 3 else {}
+        self._entry_data = entry_data
+
+    @property
+    def extra_state_attributes(self):
+        """把 IP / fId 一并显示，方便排查本地通道."""
+        attrs = {
+            "control_mode": "local" if self._local_mode else "cloud",
+            "device_ip": self._entry_data.get(CONF_DEVICE_IP) or "",
+            "fid": self._entry_data.get(CONF_FID) or "",
+        }
+        return attrs
+
+    @callback
+    def _handle_state_update(self, state: dict) -> None:
+        source = state.get("source")
+        if source:
+            self._attr_native_value = "本地控制" if source == "local" else "云端控制"
+            self.async_write_ha_state()
+
+
+class VanwardCloudStatusSensor(SensorEntity):
+    """非热水器设备的云端状态展示：状态数组按下标拆进属性."""
+
+    _attr_should_poll = False
+    _attr_has_entity_name = False
+    _attr_name = "云端状态"
+    _attr_icon = "mdi:cloud-question"
+
+    def __init__(self, hass, entry_id, device_info, entry_data):
+        """Initialize."""
+        self.hass = hass
+        self._entry_id = entry_id
+        self._attr_unique_id = entity_unique_id(entry_data, "cloud_status")
+        self._attr_device_info = device_info
+        self._entry_data = entry_data
+        self._attr_native_value = "等待云端数据"
+        self._raw: list = []
+        self._online = False
+
+    async def async_added_to_hass(self) -> None:
+        """Subscribe to state updates."""
+        await super().async_added_to_hass()
+        self.async_on_remove(
+            async_dispatcher_connect(
+                self.hass, signal_state_update(self._entry_id), self._handle_state_update
+            )
+        )
+
+    @callback
+    def _handle_state_update(self, state: dict) -> None:
+        """保存原始数组并刷新."""
+        raw = state.get("raw")
+        if not isinstance(raw, list):
+            return
+        self._raw = [int(value) for value in raw if isinstance(value, (int, float))]
+        self._online = bool(state.get("online", True))
+        self._attr_native_value = "在线" if self._online else "离线"
+        self.async_write_ha_state()
+
+    @property
+    def extra_state_attributes(self):
+        """云端内容：原始数组 + 按下标展开的字段."""
+        attrs = {
+            "device_type": self._entry_data.get(CONF_DEVICE_TYPE) or "",
+            "model": self._entry_data.get(CONF_MODEL) or "",
+            "alias": self._entry_data.get(CONF_ALIAS) or "",
+            "device_id": self._entry_data.get("device_id") or "",
+            "status_count": len(self._raw),
+            "status": list(self._raw),
+        }
+        for index, value in enumerate(self._raw[:40]):
+            attrs[f"status_{index}"] = value
+        return attrs

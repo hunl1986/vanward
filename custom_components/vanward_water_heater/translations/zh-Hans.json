@@ -9,24 +9,36 @@
             "invalid_auth": "万和账号登录失败：{error_msg}",
             "cannot_connect": "连接万和云服务器失败：{error_msg}",
             "no_device": "该万和账号下没有可添加的设备：{error_msg}",
-            "no_water_heater": "没有找到热水器：{error_msg}",
             "mqtt_cannot_connect": "连接 MQTT 服务器失败：{error_msg}",
+            "local_water_heater_only": "本地控制只支持热水器。这台设备请选择「云端控制」。",
+            "invalid_ip": "IP 地址格式不正确，例如 192.168.1.11",
+            "local_no_response": "热水器在 7799 端口没有应答。请确认浴控器已绑定、HA 与热水器在同一网段；确实要保存可勾选「无应答也保存」。",
             "unknown": "发生未知错误：{error_msg}"
         },
         "step": {
             "user": {
                 "title": "万和账号登录",
-                "description": "输入「万和智能」App 的手机号和密码，登录成功后会自动列出这个账号下的所有热水器。",
+                "description": "输入「万和智能」App 的手机号和密码，登录成功后会自动列出这个账号下的全部设备。{error_msg}",
                 "data": {
                     "mobile": "手机号",
                     "password": "密码"
                 }
             },
             "device": {
-                "title": "选择设备",
-                "description": "账号 {account} 下共找到 {count} 台热水器。\n下拉框显示顺序：别名｜设备类型｜型号｜在线状态｜设备号尾号。\n\n请手动选择要接入的那一台，选定后会自动进入下一步的 MQTT 设置。\n（这里只列出热水器，油烟机、壁挂炉等其它设备不会显示）",
+                "title": "选择设备与控制方式",
+                "description": "账号 {account} 下共 {count} 台设备，其中热水器 {heaters} 台。\n下拉框显示：别名｜设备类型｜型号｜在线状态｜设备号尾号。\n\n请手动选择要接入的设备，再在最下面选择控制方式：\n• 云端控制：走万和云，可远程，约 1 秒刷新。\n• 本地控制：走局域网 UDP 7799，需要已绑定浴控器，约 0.5 秒响应。\n油烟机、灶具等非热水器设备只支持云端控制。",
                 "data": {
-                    "device_id": "设备"
+                    "device_id": "设备",
+                    "control_mode": "控制方式"
+                }
+            },
+            "local_ip": {
+                "title": "本地控制 · 热水器 IP",
+                "description": "当前设备：{device}\n\n{found}\n\n请确认热水器本身的 IP（不是浴控器的 IP）。fId 留空会在收到广播后自动识别。",
+                "data": {
+                    "device_ip": "热水器 IP",
+                    "fid": "fId（可留空）",
+                    "force": "无应答也保存（默认勾选）"
                 }
             },
             "mqtt": {
@@ -70,7 +82,61 @@
             },
             "zhql": {
                 "name": "总耗气量"
+            },
+            "fanspeed": {
+                "name": "风机转速"
+            },
+            "channel": {
+                "name": "控制通道"
+            },
+            "cloud_status": {
+                "name": "云端状态"
             }
+        },
+        "select": {
+            "bath_mode": {
+                "name": "卫浴模式"
+            }
+        },
+        "switch": {
+            "single_cruise": {
+                "name": "单巡航"
+            },
+            "boost": {
+                "name": "水增压"
+            },
+            "cloud_power": {
+                "name": "云端电源"
+            }
+        }
+    },
+    "options": {
+        "step": {
+            "init": {
+                "title": "切换控制方式",
+                "description": "当前设备：{device}\n当前控制方式：{current}（本地 IP：{ip}）\n\n云端控制：走万和云，可远程，约 1 秒刷新。\n本地控制：走局域网 UDP 7799，约 0.5 秒响应，需要已绑定原厂浴控器。{heaters_only}{power_help}",
+                "data": {
+                    "control_mode": "控制方式",
+                    "power_index": "电源在状态数组里的下标",
+                    "power_on_value": "开值",
+                    "power_off_value": "关值"
+                }
+            },
+            "local_ip": {
+                "title": "本地控制 · 确认热水器 IP",
+                "description": "当前设备：{device}\n\n{found}\n\n提交后集成会立即按新的控制方式重载。",
+                "data": {
+                    "device_ip": "热水器 IP",
+                    "fid": "fId（可留空）",
+                    "force": "无应答也保存（默认勾选）"
+                }
+            }
+        },
+        "error": {
+            "local_water_heater_only": "本地控制只支持热水器。这台设备请选择「云端控制」。",
+            "invalid_ip": "IP 地址格式不正确，例如 192.168.1.11",
+            "local_no_response": "热水器在 7799 端口没有应答。请确认浴控器已绑定、HA 与热水器在同一网段；确实要保存可勾选「无应答也保存」。",
+            "unknown": "发生未知错误，请查看 Home Assistant 日志"
         }
     }
 }

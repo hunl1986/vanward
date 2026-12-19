@@ -28,9 +28,11 @@ from homeassistant.helpers.dispatcher import async_dispatcher_send
 
 from .const import (
     AUTO_LOGIN_URL,
+    BATH_MODES,
     CONF_ACCOUNT_PASSWORD,
     CONF_ALIAS,
     CONF_DEVICE_ID,
+    CONF_DEVICE_IP,
     CONF_DEVICE_TYPE,
     CONF_MODEL,
     CONF_MOBILE,
@@ -50,7 +52,7 @@ from .const import (
     WS_PATH,
     WS_PORT,
 )
-from .mqtt_client import SIGNAL_STATE_UPDATE
+from .mqtt_client import signal_state_update
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -225,25 +227,26 @@ async def async_auto_login(hass: HomeAssistant, uuid: str, token: str) -> dict[s
 async def _async_ws_connect(
     hass: HomeAssistant, domain: str
 ) -> aiohttp.ClientWebSocketResponse:
-    """连接 ws，必要时退回不校验证书（部分网络环境下万和的证书链不完整）."""
+    """连接万和云 ws：始终校验证书，任何情况下都不降级跳过校验.
+
+    这条连接携带账号 token 与设备状态，退化成 ssl=False 会让链路上任何人
+    都能读取或篡改。证书有问题时直接报错，由用户修好系统证书链。
+    """
     session = async_get_clientsession(hass)
     url = f"wss://{domain}:{WS_PORT}{WS_PATH}"
-    last_error: Exception | None = None
-    for verify in (True, False):
-        try:
-            return await session.ws_connect(
-                url,
-                ssl=None if verify else False,
-                heartbeat=None,
-                timeout=_LOGIN_TIMEOUT,
-                max_msg_size=0,
-            )
-        except (aiohttp.ClientSSLError, aiohttp.ClientConnectorCertificateError) as err:
-            last_error = err
-            continue
-        except (aiohttp.ClientError, asyncio.TimeoutError, OSError) as err:
-            raise VanwardConnectionError(f"连接 {url} 失败：{err}") from err
-    raise VanwardConnectionError(f"连接 {url} 失败：{last_error}")
+    try:
+        return await session.ws_connect(
+            url,
+            heartbeat=None,
+            timeout=_LOGIN_TIMEOUT,
+            max_msg_size=0,
+        )
+    except (aiohttp.ClientSSLError, aiohttp.ClientConnectorCertificateError) as err:
+        raise VanwardConnectionError(
+            f"连接 {url} 的证书校验失败：{err}。请检查 Home Assistant 主机的根证书"
+        ) from err
+    except (aiohttp.ClientError, asyncio.TimeoutError, OSError) as err:
+        raise VanwardConnectionError(f"连接 {url} 失败：{err}") from err
 
 
 # 登录响应里设备列表可能挂在这些字段上，也兼容再包一层 data
@@ -337,6 +340,26 @@ def normalize_device(device: dict[str, Any]) -> dict[str, Any]:
     status = device.get("Status")
     if status is None:
         status = device.get("status")
+    # 少数机型会在设备信息里带上局域网地址，能拿到就直接作为「本地控制」的默认 IP
+    device_ip = _first_str(
+        device,
+        (
+            "Ip",
+            "IP",
+            "ip",
+            "LocalIp",
+            "localIp",
+            "LanIp",
+            "lanIp",
+            "WifiIp",
+            "wifiIp",
+            "DeviceIp",
+            "deviceIp",
+        ),
+    ) or _first_str(
+        product,
+        ("Ip", "IP", "ip", "LocalIp", "localIp", "LanIp", "WifiIp"),
+    )
     return {
         CONF_DEVICE_ID: device_id,
         CONF_ALIAS: alias,
@@ -344,6 +367,7 @@ def normalize_device(device: dict[str, Any]) -> dict[str, Any]:
         CONF_SERIES: series,
         CONF_SW_VERSION: _first_str(device, ("Version", "version", "SWVersion")),
         CONF_DEVICE_TYPE: device_type,
+        CONF_DEVICE_IP: device_ip,
         "online": bool(online),
         "status": status if isinstance(status, list) else [],
     }
@@ -471,9 +495,12 @@ async def async_fetch_devices(
 class VanwardWSClient:
     """常驻的云端 websocket 客户端：登录、心跳、状态推送、写状态."""
 
-    def __init__(self, hass: HomeAssistant, data: dict[str, Any]) -> None:
+    def __init__(
+        self, hass: HomeAssistant, data: dict[str, Any], entry_id: str = ""
+    ) -> None:
         """Initialize the client."""
         self.hass = hass
+        self._entry_id = str(entry_id or "")
         self._mobile = str(data.get(CONF_MOBILE) or "")
         self._password = str(data.get(CONF_ACCOUNT_PASSWORD) or "")
         self._uuid = str(data.get(CONF_UUID) or "")
@@ -494,6 +521,11 @@ class VanwardWSClient:
         self._last_state: dict[str, Any] | None = None
 
     # -------------------------------------------------------------- 生命周期
+
+    @property
+    def _signal(self) -> str:
+        """本条目专属的状态信号（没有 entry_id 时退回设备号，保证不串台）."""
+        return signal_state_update(self._entry_id or self._device_id or "default")
 
     @property
     def connected(self) -> bool:
@@ -651,7 +683,7 @@ class VanwardWSClient:
             # 设备定时心跳：顺手补发一次缓存状态，
             # 避免实体比首包登录响应晚创建时一直显示旧值
             if self._last_state is not None:
-                async_dispatcher_send(self.hass, SIGNAL_STATE_UPDATE, self._last_state)
+                async_dispatcher_send(self.hass, self._signal, self._last_state)
 
     def _apply_read_status(self, status: list[int]) -> None:
         """保存读状态 -> 换算写状态 -> 推给实体."""
@@ -686,7 +718,7 @@ class VanwardWSClient:
             return
         state = self.parse_state(self._read_status)
         self._last_state = state
-        async_dispatcher_send(self.hass, SIGNAL_STATE_UPDATE, state)
+        async_dispatcher_send(self.hass, self._signal, state)
 
     @staticmethod
     def parse_state(read: list[int]) -> dict[str, Any]:
@@ -702,6 +734,7 @@ class VanwardWSClient:
 
         return {
             "switch": "打开" if idx(_READ_POWER) else "关闭",
+            "power": bool(idx(_READ_POWER)),
             "set_temp": idx(_READ_SET_TEMP),
             "cruise_mode": cruise_name,
             "real_time_water": round(idx(_READ_REAL_WATER) / 10, 2),
@@ -709,6 +742,10 @@ class VanwardWSClient:
             "total_water": round(idx(_READ_TOTAL_WATER) / 10, 2),
             "total_gas": round(idx(_READ_TOTAL_GAS) / 10, 3),
             "flags": idx(_READ_FLAGS),
+            # 非热水器设备只靠这几个通用键展示云端内容
+            "raw": list(read),
+            "source": "cloud",
+            "online": True,
         }
 
     # -------------------------------------------------------------- 控制
@@ -735,6 +772,25 @@ class VanwardWSClient:
     async def async_trigger_cruise(self) -> bool:
         """触发一次零冷水巡航（热水器完成后自动停止）."""
         return await self._async_write(9, 1)
+
+    async def async_set_bath_mode(self, code: int) -> bool:
+        """切换卫浴模式（写状态下标 1）：1 普通 / 3 浴缸 / 17 洗漱 / 24 儿童浴 / 27 冷热浴."""
+        if int(code) not in BATH_MODES:
+            _LOGGER.warning("未知卫浴模式码 %s，指令已忽略", code)
+            return False
+        return await self._async_write(1, int(code))
+
+    async def async_set_boost(self, on: bool) -> bool:
+        """水增压：巡航位 bit5."""
+        current = self._write_status[_WRITE_CRUISE] if self._write_status else 0
+        return await self.async_set_cruise_mode(current & 0x0F, boost=on)
+
+    async def async_set_single_cruise(self, on: bool) -> bool:
+        """单巡航：云端只支持触发一次，关闭交给固件自己结束."""
+        if not on:
+            _LOGGER.info("云端通道不支持停止单巡航，已忽略（等固件自己结束）")
+            return False
+        return await self.async_trigger_cruise()
 
     async def _async_write(self, index: int, value: int) -> bool:
         """改一个写状态字段并整包下发."""
@@ -773,3 +829,136 @@ class VanwardWSClient:
         self._dispatch_state()
         _LOGGER.info("已下发状态：字段 %s = %s", index, value)
         return True
+
+    # -------------------------------------------------------------- 非热水器通用控制
+    async def _async_send_update(self, values: list[int], *, update_cache: bool) -> bool:
+        """下发一组状态值；短控制帧不改本地缓存，等设备 0x22 推送回读."""
+        ws = self._ws
+        if ws is None or ws.closed:
+            _LOGGER.warning("万和云未连接，状态未下发")
+            return False
+        try:
+            numbers = [int(value) for value in values]
+        except (TypeError, ValueError):
+            _LOGGER.warning("状态数组里有非数字，已忽略：%s", values)
+            return False
+        if not numbers:
+            _LOGGER.warning("状态数组为空，已忽略")
+            return False
+
+        async with self._send_lock:
+            payload = {
+                "Status": numbers,
+                "Id": self._device_id,
+                "MsgId": 1,
+                "Timestamp": int(time.time()),
+                "Model": self._model,
+                "Series": self._series,
+            }
+            try:
+                await ws.send_bytes(pack_frame(OP_UPDATE, payload))
+            except Exception as err:  # noqa: BLE001 - 发送失败等重连
+                _LOGGER.error("下发状态失败：%s", err)
+                return False
+
+        if update_cache:
+            self._read_status = list(numbers)
+            self._dispatch_state()
+        _LOGGER.info("已下发状态：%s 项", len(numbers))
+        return True
+
+    async def async_write_status(self, status: list[int]) -> bool:
+        """把完整状态数组整包写回云端（油烟机 / 灶具等非热水器用）.
+
+        万和 App 对这些设备还有更短的「控制帧」，但长度与字段随品类不同；
+        这个整包接口保留给没有专用控制帧的设备 / 用户自定义数组。
+        """
+        return await self._async_send_update(status, update_cache=True)
+
+    # -------------------------------------------------------------- 烟机专用控制帧（实测）
+    def range_hood_command(self, **changes: int) -> list[int]:
+        """按当前回读值组 10 项烟机控制帧.
+
+        实测（CXW-310-L13Q）：[0]=1 开机 / 2 关机，[1]=照明，[4]=模式，
+        [5]=风速 1~6，[6]=延时关机；对应回读 Status 的下标 1/2/5/6/8。
+        """
+        read = self._read_status or []
+
+        def idx(index: int, default: int = 0) -> int:
+            if index < len(read):
+                try:
+                    return int(read[index])
+                except (TypeError, ValueError):
+                    return default
+            return default
+
+        values = {
+            "power": 1,
+            "light": 1 if idx(2) else 0,
+            "mode": idx(5) or 1,
+            "speed": idx(6) or 2,
+            "delay": 1 if idx(8) else 0,
+        }
+        values.update({key: int(value) for key, value in changes.items() if value is not None})
+        return [
+            values["power"],
+            values["light"],
+            0,
+            0,
+            values["mode"],
+            values["speed"],
+            values["delay"],
+            0,
+            0,
+            0,
+        ]
+
+    async def async_set_range_hood(self, **changes: int) -> bool:
+        """下发烟机控制帧（开机 / 照明 / 模式 / 风速 / 延时）."""
+        if self._read_status is None:
+            _LOGGER.warning("还没收到烟机状态，控制指令已忽略；等一次状态推送后重试")
+            return False
+        if int(changes.get("power") or 1) != 1 and not self._range_hood_power_on():
+            _LOGGER.warning("烟机已关闭，请先打开电源再操作其它功能")
+            return False
+        return await self._async_send_update(
+            self.range_hood_command(**changes), update_cache=False
+        )
+
+    def _range_hood_power_on(self) -> bool:
+        """回读电源位（Status[1]）."""
+        read = self._read_status or []
+        if len(read) < 2:
+            return False
+        try:
+            return bool(int(read[1]))
+        except (TypeError, ValueError):
+            return False
+
+    async def async_set_range_hood_power(self, on: bool) -> bool:
+        """烟机开关：开机用短控制帧，关机用全 0 状态（实测关机码单独下发不生效）."""
+        if self._read_status is None:
+            _LOGGER.warning("还没收到烟机状态，开关指令已忽略；等一次状态推送后重试")
+            return False
+        if on:
+            return await self.async_set_range_hood(power=1)
+        return await self.async_write_status([0] * len(self._read_status))
+
+    async def async_set_status_index(self, index: int, value: int) -> bool:
+        """改状态数组里的一个下标并整包下发（非热水器通用控制）."""
+        if self._read_status is None:
+            _LOGGER.warning("还没收到设备状态，无法按原数组下发；等一次状态推送后重试")
+            return False
+        try:
+            index = int(index)
+            value = int(value)
+        except (TypeError, ValueError):
+            return False
+        if index < 0 or index > 63:
+            _LOGGER.warning("状态下标 %s 超出范围（0~63），已忽略", index)
+            return False
+        status = list(self._read_status)
+        while len(status) <= index:
+            status.append(0)
+        status[index] = value
+        return await self.async_write_status(status)

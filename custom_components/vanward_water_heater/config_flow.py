@@ -1,15 +1,19 @@
 """Config flow for Vanward Water Heater integration.
 
-添加集成三屏：
+添加集成四屏（按设备品类动态跳屏）：
 
-1. ``user``   ：万和账号的手机号 + 密码（登录成功才进入下一屏）；
-2. ``device`` ：列出该账号下所有设备（别名 / 类型 / 型号 / 在线状态），
-                **由用户手动选择**一台，不自动选；
-3. ``mqtt``   ：MQTT 服务器设置（原来的界面），用来恢复 MQTT 状态发布与自动发现；
-                服务器地址留空则跳过 MQTT。
+1. ``user``      ：万和账号的手机号 + 密码（登录成功才进入下一屏）；
+2. ``device``    ：列出账号下**全部**设备（别名 / 类型 / 型号 / 在线状态），
+                   由用户手动选择，并在最底部选择控制通道（云端 / 本地）；
+3. ``local_ip``  ：仅「热水器 + 本地控制」时出现。自动监听 7799 广播并探测设备，
+                   把 IP / fId 预填好，用户确认或改一下即可；
+4. ``mqtt``      ：MQTT 服务器设置（原来的界面），留空跳过；仅热水器需要。
 
-选中设备后 uuid / token / ws 域名 / DeviceId / 型号 / 系列 / 固件版本全部自动带入，
-控制指令走不需要签名的 websocket 通道。
+非热水器设备（油烟机、灶具、净水器等）只走云端：不做本地控制，
+添加后由实体把云端状态数组原样展示出来。
+
+另外提供选项流程（集成条目上的「配置」按钮）：随时在云端 / 本地之间切换，
+切本地时重新探测并确认热水器 IP，保存后自动重载条目。
 """
 from __future__ import annotations
 
@@ -37,17 +41,35 @@ import homeassistant.helpers.config_validation as cv
 from .const import (
     CONF_ACCOUNT_PASSWORD,
     CONF_ALIAS,
+    CONF_CONTROL_MODE,
     CONF_DEVICE_ID,
+    CONF_DEVICE_IP,
     CONF_DEVICE_TYPE,
+    CONF_FID,
+    CONF_IS_WATER_HEATER,
     CONF_MODEL,
     CONF_MOBILE,
+    CONF_POWER_INDEX,
+    CONF_POWER_OFF_VALUE,
+    CONF_POWER_ON_VALUE,
     CONF_SERIES,
     CONF_SW_VERSION,
     CONF_TOKEN,
     CONF_UUID,
     CONF_WS_DOMAIN,
+    CONTROL_MODE_CLOUD,
+    CONTROL_MODE_LOCAL,
+    DEFAULT_POWER_INDEX,
+    DEFAULT_POWER_OFF_VALUE,
+    DEFAULT_POWER_ON_VALUE,
     DOMAIN,
 )
+from homeassistant.helpers.selector import (
+    TextSelector,
+    TextSelectorConfig,
+    TextSelectorType,
+)
+from .vanward_local import discover_devices, probe_device
 from .vanward_ws import (
     VanwardAuthError,
     VanwardConnectionError,
@@ -60,6 +82,51 @@ from .vanward_ws import (
 _LOGGER = logging.getLogger(__name__)
 
 _MOBILE_RE = re.compile(r"^1\d{10}$")
+_IPV4_RE = re.compile(r"^\d{1,3}(\.\d{1,3}){3}$")
+
+# 设备品类识别：先看服务端给的类型，再退回别名 / 型号关键词
+_KIND_RULES: tuple[tuple[tuple[str, ...], str], ...] = (
+    (("热水器",), "热水器"),
+    (("油烟机", "烟机"), "抽油烟机"),
+    (("集成灶",), "集成灶"),
+    (("灶",), "燃气灶"),
+    (("净水",), "净水器"),
+    (("洗碗",), "洗碗机"),
+    (("消毒柜",), "消毒柜"),
+    (("壁挂炉", "采暖"), "壁挂炉"),
+    (("蒸烤", "烤箱"), "蒸烤箱"),
+    (("冰箱",), "冰箱"),
+    (("空调",), "空调"),
+)
+
+
+def device_kind(device: dict[str, Any]) -> str:
+    """判断设备品类（用于下拉框文字与是否走本地控制）."""
+    text = " ".join(
+        str(device.get(key) or "")
+        for key in (CONF_DEVICE_TYPE, CONF_ALIAS, CONF_MODEL)
+    )
+    for keywords, kind in _KIND_RULES:
+        if any(keyword in text for keyword in keywords):
+            return kind
+    # 类型为空且看不出别的品类：按热水器处理（老固件常见）
+    if not str(device.get(CONF_DEVICE_TYPE) or "").strip():
+        return "热水器"
+    return str(device.get(CONF_DEVICE_TYPE) or "").strip() or "其他设备"
+
+
+def is_water_heater(device: dict[str, Any]) -> bool:
+    """是否热水器（只有热水器才建 climate / 支持本地控制）."""
+    return device_kind(device) == "热水器"
+
+
+def _device_label(device: dict[str, Any]) -> str:
+    """下拉框文字：别名 · 品类 · 型号 · 在线状态 · DeviceId 尾号."""
+    alias = str(device.get(CONF_ALIAS) or "").strip() or "未命名设备"
+    model = str(device.get(CONF_MODEL) or "").strip() or "未知型号"
+    online = "在线" if device.get("online") else "离线"
+    tail = str(device.get(CONF_DEVICE_ID) or "")[-6:]
+    return f"{alias}｜{device_kind(device)}｜{model}｜{online}｜…{tail}"
 
 
 def _user_schema(mobile: str = "") -> vol.Schema:
@@ -67,13 +134,44 @@ def _user_schema(mobile: str = "") -> vol.Schema:
     return vol.Schema(
         {
             vol.Required(CONF_MOBILE, default=mobile): str,
-            vol.Required(CONF_PASSWORD): str,
+            vol.Required(CONF_PASSWORD): TextSelector(
+                TextSelectorConfig(type=TextSelectorType.PASSWORD)
+            ),
+        }
+    )
+
+
+def _device_schema(devices: list[dict[str, Any]], mode: str = "") -> vol.Schema:
+    """第 2 屏：设备下拉 + 底部控制通道选择（不给默认设备，必须手动选）."""
+    options = {
+        device[CONF_DEVICE_ID]: _device_label(device) for device in devices
+    }
+    return vol.Schema(
+        {
+            vol.Required(CONF_DEVICE_ID): vol.In(options),
+            vol.Optional(CONF_CONTROL_MODE, default=mode or CONTROL_MODE_CLOUD): vol.In(
+                {
+                    CONTROL_MODE_CLOUD: "云端控制（走万和云，可远程，约 1 秒刷新）",
+                    CONTROL_MODE_LOCAL: "本地控制（局域网 UDP 7799，需已绑定浴控器，约 0.5 秒响应）",
+                }
+            ),
+        }
+    )
+
+
+def _local_schema(ip: str = "", fid: str = "") -> vol.Schema:
+    """第 3 屏：热水器 IP（自动探测预填）+ fId（留空自动识别）."""
+    return vol.Schema(
+        {
+            vol.Required(CONF_DEVICE_IP, default=ip): str,
+            vol.Optional(CONF_FID, default=fid): str,
+            vol.Optional("force", default=True): bool,
         }
     )
 
 
 def _mqtt_schema(last: dict[str, Any] | None = None) -> vol.Schema:
-    """第 3 屏表单；出错重显时保留刚才填过的值."""
+    """第 4 屏表单；出错重显时保留刚才填过的值."""
     last = last or {}
     return vol.Schema(
         {
@@ -84,7 +182,7 @@ def _mqtt_schema(last: dict[str, Any] | None = None) -> vol.Schema:
             ): str,
             vol.Optional(
                 CONF_PASSWORD, default=str(last.get(CONF_PASSWORD, ""))
-            ): str,
+            ): TextSelector(TextSelectorConfig(type=TextSelectorType.PASSWORD)),
             vol.Optional(
                 CONF_NAME, default=str(last.get(CONF_NAME, "万和热水器"))
             ): str,
@@ -92,74 +190,38 @@ def _mqtt_schema(last: dict[str, Any] | None = None) -> vol.Schema:
     )
 
 
-def _is_water_heater(device: dict[str, Any]) -> bool:
-    """判断是不是热水器类设备（燃气 / 电 / 零冷水都算）."""
-    return "热水器" in str(device.get(CONF_DEVICE_TYPE) or "")
-
-
-# 明确不是热水器的品类关键词（服务端没给类型时，用别名/型号排除）
-_NOT_WATER_HEATER_KEYWORDS = (
-    "油烟机",
-    "烟机",
-    "灶",
-    "净水",
-    "洗碗",
-    "消毒柜",
-    "壁挂炉",
-    "采暖",
-    "蒸烤",
-    "集成灶",
-    "热水壶",
-)
-
-
-def _looks_like_other_product(device: dict[str, Any]) -> bool:
-    """类型为空时，靠别名 / 型号里的关键词判断是不是别的家电."""
-    text = f"{device.get(CONF_ALIAS) or ''}{device.get(CONF_MODEL) or ''}"
-    return any(keyword in text for keyword in _NOT_WATER_HEATER_KEYWORDS)
-
-
-def _filter_water_heaters(
-    devices: list[dict[str, Any]]
-) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
-    """只保留热水器，返回 (保留的设备, 被排除的设备).
-
-    本集成的实体（climate / 水温 / 巡航 / 能耗）只对热水器有意义，
-    所以油烟机、壁挂炉、净水器等一律不列出来。
-    类型字段为空的老固件，用别名 / 型号排掉其它品类，其余按热水器处理。
-    """
-    kept = [
-        device
-        for device in devices
-        if _is_water_heater(device)
-        or (
-            not str(device.get(CONF_DEVICE_TYPE) or "").strip()
-            and not _looks_like_other_product(device)
-        )
-    ]
-    skipped = [device for device in devices if device not in kept]
-    if kept:
-        return kept, skipped
-    # 一个都判断不出来时不做过滤，避免下拉框空的没法继续
-    return list(devices), []
-
-
-def _device_label(device: dict[str, Any]) -> str:
-    """下拉框文字：别名 · 设备类型 · 型号 · 在线状态 · DeviceId 尾号."""
-    alias = str(device.get(CONF_ALIAS) or "").strip() or "未命名设备"
-    device_type = str(device.get(CONF_DEVICE_TYPE) or "").strip() or "未知类型"
-    model = str(device.get(CONF_MODEL) or "").strip() or "未知型号"
-    online = "在线" if device.get("online") else "离线"
-    tail = str(device.get(CONF_DEVICE_ID) or "")[-6:]
-    return f"{alias}｜{device_type}｜{model}｜{online}｜…{tail}"
-
-
 class MqttConnectError(HomeAssistantError):
     """MQTT 连不上."""
 
 
+async def _async_check_local(
+    hass: HomeAssistant, ip: str, fid: str, force: bool
+) -> tuple[str, str, str]:
+    """校验本地控制的 IP 并探测，返回 (fid, 错误键, 中文提示).
+
+    错误键为空表示通过；``invalid_ip`` 指字段错误，``local_no_response`` 指整体错误。
+    """
+    if not _IPV4_RE.match(ip):
+        return fid, "invalid_ip", f"⚠️ {ip} 不是合法的 IPv4 地址（应形如 192.168.1.11）。"
+    try:
+        probe = await hass.async_add_executor_job(probe_device, ip)
+    except Exception as err:  # noqa: BLE001 - 探测失败按无应答处理
+        _LOGGER.warning("探测 %s 失败：%s", ip, err)
+        probe = {"online": False}
+
+    if probe.get("online"):
+        fid = fid or str(probe.get("fid") or "")
+        rtt = probe.get("rtt")
+        rtt_text = f"，应答 {rtt} ms" if rtt is not None else ""
+        tail = f"，fId …{fid[-8:]}" if fid else "，fId 待广播识别"
+        return fid, "", f"✅ 刚才探测 {ip} 有应答{rtt_text}{tail}。"
+    if force:
+        return fid, "", f"⚠️ {ip} 没有应答，已按「无应答也保存」继续；启动后会持续监听广播。"
+    return fid, "local_no_response", f"⚠️ 刚才探测 {ip} 没有应答（查询已重试 3 次）。"
+
+
 async def _async_validate_mqtt(hass: HomeAssistant, data: dict[str, Any]) -> None:
-    """测试 MQTT 连接（沿用原来的实现，在线程池里跑，不阻塞事件循环）."""
+    """测试 MQTT 连接（在线程池里跑，不阻塞事件循环）."""
     import paho.mqtt.client as mqtt
 
     result = {"connected": False, "error": ""}
@@ -223,7 +285,7 @@ async def _async_validate_mqtt(hass: HomeAssistant, data: dict[str, Any]) -> Non
 class ConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
     """Handle a config flow for Vanward Water Heater."""
 
-    VERSION = 3
+    VERSION = 4
 
     def __init__(self) -> None:
         """初始化向导缓存."""
@@ -231,14 +293,17 @@ class ConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
         self._account: dict[str, Any] = {}
         self._devices: list[dict[str, Any]] = []
         self._device: dict[str, Any] = {}
+        self._control_mode = CONTROL_MODE_CLOUD
         self._login_error = ""
         self._mqtt_error = ""
+        self._scan: list[dict[str, Any]] | None = None
+        self._probe_note = ""
 
     # -------------------------------------------------------------- 第 1 屏：登录
     async def async_step_user(
         self, user_input: dict[str, Any] | None = None
     ) -> FlowResult:
-        """手机号 + 密码登录，成功后列出设备."""
+        """手机号 + 密码登录，成功后列出全部设备."""
         errors: dict[str, str] = {}
         self._login_error = ""
 
@@ -276,42 +341,15 @@ class ConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                     errors["base"] = "unknown"
                     self._login_error = str(err)
                 else:
-                    self._account = {
-                        **account,
-                        CONF_ACCOUNT_PASSWORD: password,
-                    }
-                    # 只保留热水器，其它设备（油烟机 / 壁挂炉 …）不进下拉框
-                    kept, skipped = _filter_water_heaters(devices)
+                    self._account = {**account, CONF_ACCOUNT_PASSWORD: password}
+                    self._devices = list(devices)
                     _LOGGER.info(
-                        "万和账号 %s 登录成功：云端共 %s 台设备，热水器 %s 台",
+                        "万和账号 %s 登录成功：云端共 %s 台设备（热水器 %s 台）",
                         mobile,
                         len(devices),
-                        len(kept),
+                        sum(1 for device in devices if is_water_heater(device)),
                     )
-                    if skipped:
-                        _LOGGER.info(
-                            "已隐藏非热水器设备 %s 台：%s",
-                            len(skipped),
-                            "、".join(
-                                f"{d.get(CONF_ALIAS) or d.get(CONF_MODEL) or d[CONF_DEVICE_ID]}"
-                                f"({d.get(CONF_DEVICE_TYPE) or '未知类型'})"
-                                for d in skipped
-                            ),
-                        )
-                    if not kept:
-                        errors["base"] = "no_water_heater"
-                        self._login_error = (
-                            f"云端返回 {len(devices)} 台设备，但没有识别到热水器"
-                        )
-                        return self.async_show_form(
-                            step_id="user",
-                            data_schema=_user_schema(mobile),
-                            errors=errors,
-                            description_placeholders={
-                                "error_msg": self._login_error,
-                            },
-                        )
-                    self._devices = kept
+                    self._scan = None
                     return await self.async_step_device()
 
         return self.async_show_form(
@@ -320,53 +358,136 @@ class ConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                 str((user_input or {}).get(CONF_MOBILE, "")).strip()
             ),
             errors=errors,
-            description_placeholders={
-                "error_msg": self._login_error,
-            },
+            description_placeholders={"error_msg": self._login_error},
         )
 
-    # -------------------------------------------------------------- 第 2 屏：选设备
+    # -------------------------------------------------------------- 第 2 屏：选设备 + 控制通道
     async def async_step_device(
         self, user_input: dict[str, Any] | None = None
     ) -> FlowResult:
-        """列出账号下的热水器，手动选一台后进入 MQTT 设置."""
+        """列出全部设备（不再只显示热水器），底部选择云端 / 本地控制."""
         if not self._devices:
             return await self.async_step_user()
 
+        errors: dict[str, str] = {}
+
         if user_input is not None:
-            device_id = str(user_input[CONF_DEVICE_ID])
+            device_id = str(user_input.get(CONF_DEVICE_ID, ""))
+            mode = str(user_input.get(CONF_CONTROL_MODE) or CONTROL_MODE_CLOUD)
             device = next(
                 (item for item in self._devices if item[CONF_DEVICE_ID] == device_id),
                 None,
             )
             if device is None:
                 return await self.async_step_device()
+            if mode not in (CONTROL_MODE_CLOUD, CONTROL_MODE_LOCAL):
+                mode = CONTROL_MODE_CLOUD
+            if mode == CONTROL_MODE_LOCAL and not is_water_heater(device):
+                errors[CONF_CONTROL_MODE] = "local_water_heater_only"
 
-            await self.async_set_unique_id(device_id)
-            self._abort_if_unique_id_configured()
+            if not errors:
+                await self.async_set_unique_id(device_id)
+                self._abort_if_unique_id_configured()
 
-            self._device = device
-            _LOGGER.info("已选择设备：%s", _device_label(device))
-            return await self.async_step_mqtt()
+                self._device = device
+                self._control_mode = mode
+                _LOGGER.info(
+                    "已选择设备：%s（%s 控制）",
+                    _device_label(device),
+                    "本地" if mode == CONTROL_MODE_LOCAL else "云端",
+                )
+                if mode == CONTROL_MODE_LOCAL:
+                    return await self.async_step_local_ip()
+                if is_water_heater(device):
+                    return await self.async_step_mqtt()
+                # 非热水器只做云端状态展示，不需要 MQTT
+                return self._async_create_entry({})
 
-        options = {
-            device[CONF_DEVICE_ID]: _device_label(device) for device in self._devices
-        }
         return self.async_show_form(
             step_id="device",
-            data_schema=vol.Schema(
-                {
-                    # 不给默认值：下拉框一开始是空的，必须自己选一台
-                    vol.Required(CONF_DEVICE_ID): vol.In(options)
-                }
+            data_schema=_device_schema(
+                self._devices,
+                str((user_input or {}).get(CONF_CONTROL_MODE) or ""),
             ),
+            errors=errors,
             description_placeholders={
-                "count": str(len(options)),
+                "count": str(len(self._devices)),
+                "heaters": str(
+                    sum(1 for device in self._devices if is_water_heater(device))
+                ),
                 "account": str(self._account.get(CONF_MOBILE, "")),
             },
         )
 
-    # -------------------------------------------------------------- 第 3 屏：MQTT
+    # -------------------------------------------------------------- 第 3 屏：本地 IP
+    async def async_step_local_ip(
+        self, user_input: dict[str, Any] | None = None
+    ) -> FlowResult:
+        """热水器 + 本地控制：自动探测局域网 IP / fId，让用户确认."""
+        errors: dict[str, str] = {}
+
+        guess_ip = str(self._device.get(CONF_DEVICE_IP) or "").strip()
+        if self._scan is None:
+            self._scan = await self._async_scan(guess_ip)
+            self._probe_note = self._build_probe_note(guess_ip, self._scan)
+
+        guess_fid = ""
+        for item in self._scan or []:
+            if not guess_ip:
+                guess_ip = str(item.get("ip") or "")
+            if item.get("fid") and (not guess_ip or item.get("ip") == guess_ip):
+                guess_fid = str(item["fid"])
+
+        if user_input is not None:
+            ip = str(user_input.get(CONF_DEVICE_IP, "")).strip()
+            fid = str(user_input.get(CONF_FID, "")).strip()
+            force = bool(user_input.get("force"))
+            fid, error, note = await _async_check_local(self.hass, ip, fid, force)
+            self._probe_note = note
+            if error == "invalid_ip":
+                errors[CONF_DEVICE_IP] = error
+            elif error:
+                errors["base"] = error
+            else:
+                self._device[CONF_DEVICE_IP] = ip
+                self._device[CONF_FID] = fid
+                _LOGGER.info("本地控制确认：%s（fId %s）", ip, fid or "待识别")
+                return await self.async_step_mqtt()
+
+        return self.async_show_form(
+            step_id="local_ip",
+            data_schema=_local_schema(
+                str((user_input or {}).get(CONF_DEVICE_IP, "") or guess_ip),
+                str((user_input or {}).get(CONF_FID, "") or guess_fid),
+            ),
+            errors=errors,
+            description_placeholders={
+                "device": _device_label(self._device) if self._device else "",
+                "found": self._describe_scan(),
+            },
+        )
+
+    async def _async_scan(self, ip_hint: str = "") -> list[dict[str, Any]]:
+        """主动广播查询 + 被动监听 6 秒，返回局域网里的热水器."""
+        found: list[dict[str, Any]] = []
+        try:
+            found = await self.hass.async_add_executor_job(
+                discover_devices, ip_hint, 6.0
+            )
+        except Exception as err:  # noqa: BLE001 - 探测失败不阻塞流程
+            _LOGGER.warning("探测局域网热水器失败：%s", err)
+        _LOGGER.info("本地探测到 %s 台设备：%s", len(found), found)
+        return found
+
+    def _build_probe_note(self, guess_ip: str, found: list[dict[str, Any]]) -> str:
+        """首屏就把「这个 IP 到底有没有探到」说清楚."""
+        return _probe_note_for(guess_ip, found)
+
+    def _describe_scan(self) -> str:
+        """把探测结果写成中文，显示在表单里."""
+        return _describe_found(self._scan, self._probe_note)
+
+    # -------------------------------------------------------------- 第 4 屏：MQTT
     async def async_step_mqtt(
         self, user_input: dict[str, Any] | None = None
     ) -> FlowResult:
@@ -400,8 +521,12 @@ class ConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
 
     # -------------------------------------------------------------- 创建条目
     def _async_create_entry(self, mqtt_data: dict[str, Any]) -> FlowResult:
-        """账号 + 设备 + MQTT 全部写进配置条目."""
+        """账号 + 设备 + 控制方式 + MQTT 全部写进配置条目."""
         device = self._device
+        water_heater = is_water_heater(device)
+        mode = self._control_mode
+        if not water_heater:
+            mode = CONTROL_MODE_CLOUD
         data = {
             **self._account,
             CONF_DEVICE_ID: device.get(CONF_DEVICE_ID, ""),
@@ -409,9 +534,18 @@ class ConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
             CONF_MODEL: device.get(CONF_MODEL, ""),
             CONF_SERIES: device.get(CONF_SERIES, ""),
             CONF_SW_VERSION: device.get(CONF_SW_VERSION, ""),
-            CONF_DEVICE_TYPE: device.get(CONF_DEVICE_TYPE, ""),
+            CONF_DEVICE_TYPE: device_kind(device),
+            CONF_IS_WATER_HEATER: water_heater,
+            CONF_CONTROL_MODE: mode,
+            CONF_DEVICE_IP: str(device.get(CONF_DEVICE_IP) or ""),
+            CONF_FID: str(device.get(CONF_FID) or ""),
             **mqtt_data,
         }
+        if not water_heater:
+            # 非热水器：先给一组「电源」默认映射，可在「配置」里改
+            data.setdefault(CONF_POWER_INDEX, DEFAULT_POWER_INDEX)
+            data.setdefault(CONF_POWER_ON_VALUE, DEFAULT_POWER_ON_VALUE)
+            data.setdefault(CONF_POWER_OFF_VALUE, DEFAULT_POWER_OFF_VALUE)
         title = (
             str(device.get(CONF_ALIAS) or "").strip()
             or str(mqtt_data.get(CONF_NAME) or "").strip()
@@ -419,10 +553,251 @@ class ConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
             or "万和热水器"
         )
         _LOGGER.info(
-            "配置完成：%s｜MQTT %s",
+            "配置完成：%s｜%s｜%s",
             title,
-            f"{mqtt_data.get(CONF_HOST)}:{mqtt_data.get(CONF_PORT)}"
+            "本地控制" if mode == CONTROL_MODE_LOCAL else "云端控制",
+            f"MQTT {mqtt_data.get(CONF_HOST)}:{mqtt_data.get(CONF_PORT)}"
             if mqtt_data.get(CONF_HOST)
-            else "未启用",
+            else "未启用 MQTT",
         )
         return self.async_create_entry(title=title, data=data)
+
+    @staticmethod
+    def async_get_options_flow(config_entry) -> "VanwardOptionsFlow":
+        """集成条目上的「配置」按钮：随时切换云端 / 本地控制."""
+        return VanwardOptionsFlow(config_entry)
+
+
+class VanwardOptionsFlow(config_entries.OptionsFlow):
+    """选项流程：切换控制通道，本地时可重新探测并改 IP / fId."""
+
+    def __init__(self, entry=None) -> None:
+        """兼容新旧 HA：新版本由框架注入 config_entry."""
+        self._entry_fallback = entry
+        self._scan: list[dict[str, Any]] | None = None
+        self._probe_note = ""
+        self._mode = CONTROL_MODE_CLOUD
+
+    @property
+    def entry(self):
+        """当前配置条目."""
+        return getattr(self, "config_entry", None) or self._entry_fallback
+
+    async def async_step_init(
+        self, user_input: dict[str, Any] | None = None
+    ) -> FlowResult:
+        """第 1 步：选云端 / 本地."""
+        entry = self.entry
+        data = entry.data
+        is_wh = bool(data.get(CONF_IS_WATER_HEATER, True))
+        current = str(data.get(CONF_CONTROL_MODE) or CONTROL_MODE_CLOUD)
+        errors: dict[str, str] = {}
+
+        power_extra: dict[str, int] = {}
+        if user_input is not None:
+            mode = str(user_input.get(CONF_CONTROL_MODE) or CONTROL_MODE_CLOUD)
+            if mode not in (CONTROL_MODE_CLOUD, CONTROL_MODE_LOCAL):
+                mode = CONTROL_MODE_CLOUD
+            if mode == CONTROL_MODE_LOCAL and not is_wh:
+                errors[CONF_CONTROL_MODE] = "local_water_heater_only"
+            if not is_wh:
+                power_extra = {
+                    CONF_POWER_INDEX: _clamp(
+                        user_input.get(CONF_POWER_INDEX, DEFAULT_POWER_INDEX), 0, 63
+                    ),
+                    CONF_POWER_ON_VALUE: _clamp(
+                        user_input.get(CONF_POWER_ON_VALUE, DEFAULT_POWER_ON_VALUE), 0, 255
+                    ),
+                    CONF_POWER_OFF_VALUE: _clamp(
+                        user_input.get(CONF_POWER_OFF_VALUE, DEFAULT_POWER_OFF_VALUE), 0, 255
+                    ),
+                }
+            if not errors:
+                self._mode = mode
+                if mode == CONTROL_MODE_LOCAL:
+                    return await self.async_step_local_ip()
+                return self._async_save(
+                    mode,
+                    str(data.get(CONF_DEVICE_IP) or ""),
+                    str(data.get(CONF_FID) or ""),
+                    power_extra if not is_wh else None,
+                )
+
+        options = {
+            CONTROL_MODE_CLOUD: "云端控制（走万和云，可远程，约 1 秒刷新）",
+        }
+        if is_wh:
+            options[CONTROL_MODE_LOCAL] = (
+                "本地控制（局域网 UDP 7799，需已绑定浴控器，约 0.5 秒响应）"
+            )
+        fields = {
+            vol.Required(CONF_CONTROL_MODE, default=current): vol.In(options),
+        }
+        if not is_wh:
+            fields[
+                vol.Optional(
+                    CONF_POWER_INDEX,
+                    default=int(data.get(CONF_POWER_INDEX, DEFAULT_POWER_INDEX)),
+                )
+            ] = int
+            fields[
+                vol.Optional(
+                    CONF_POWER_ON_VALUE,
+                    default=int(data.get(CONF_POWER_ON_VALUE, DEFAULT_POWER_ON_VALUE)),
+                )
+            ] = int
+            fields[
+                vol.Optional(
+                    CONF_POWER_OFF_VALUE,
+                    default=int(data.get(CONF_POWER_OFF_VALUE, DEFAULT_POWER_OFF_VALUE)),
+                )
+            ] = int
+        schema = vol.Schema(fields)
+        return self.async_show_form(
+            step_id="init",
+            data_schema=schema,
+            errors=errors,
+            description_placeholders={
+                "device": _entry_label(data),
+                "current": "本地控制" if current == CONTROL_MODE_LOCAL else "云端控制",
+                "ip": str(data.get(CONF_DEVICE_IP) or "未填写"),
+                "heaters_only": "" if is_wh else "\n这台设备不是热水器，只能使用云端控制。",
+                "power_help": ""
+                if is_wh
+                else "\n\n云端控制这些设备靠「整包状态回传」：下面填写电源在状态数组里的下标和开 / 关值（默认下标 1，开 1，关 0）。\n其它功能（风量、照明等）可用服务 vanward_water_heater.set_status 按下标下发，先用「云端状态」传感器看 status_N 判断含义。",
+            },
+        )
+
+    async def async_step_local_ip(
+        self, user_input: dict[str, Any] | None = None
+    ) -> FlowResult:
+        """第 2 步（仅本地）：重新探测并确认热水器 IP."""
+        entry = self.entry
+        data = entry.data
+        errors: dict[str, str] = {}
+
+        guess_ip = str(data.get(CONF_DEVICE_IP) or "").strip()
+        if self._scan is None:
+            self._scan = await self._async_scan(guess_ip)
+            self._probe_note = _probe_note_for(guess_ip, self._scan)
+
+        guess_fid = str(data.get(CONF_FID) or "")
+        for item in self._scan or []:
+            if not guess_ip:
+                guess_ip = str(item.get("ip") or "")
+            if item.get("fid") and (not guess_ip or item.get("ip") == guess_ip):
+                guess_fid = str(item["fid"])
+
+        if user_input is not None:
+            ip = str(user_input.get(CONF_DEVICE_IP, "")).strip()
+            fid = str(user_input.get(CONF_FID, "")).strip()
+            force = bool(user_input.get("force"))
+            fid, error, note = await _async_check_local(self.hass, ip, fid, force)
+            self._probe_note = note
+            if error == "invalid_ip":
+                errors[CONF_DEVICE_IP] = error
+            elif error:
+                errors["base"] = error
+            else:
+                return self._async_save(CONTROL_MODE_LOCAL, ip, fid)
+
+        return self.async_show_form(
+            step_id="local_ip",
+            data_schema=_local_schema(
+                str((user_input or {}).get(CONF_DEVICE_IP, "") or guess_ip),
+                str((user_input or {}).get(CONF_FID, "") or guess_fid),
+            ),
+            errors=errors,
+            description_placeholders={
+                "device": _entry_label(data),
+                "found": _describe_found(self._scan, self._probe_note),
+            },
+        )
+
+    async def _async_scan(self, ip_hint: str = "") -> list[dict[str, Any]]:
+        """主动广播查询 + 被动监听，返回局域网里的热水器."""
+        found: list[dict[str, Any]] = []
+        try:
+            found = await self.hass.async_add_executor_job(
+                discover_devices, ip_hint, 6.0
+            )
+        except Exception as err:  # noqa: BLE001 - 探测失败不阻塞流程
+            _LOGGER.warning("探测局域网热水器失败：%s", err)
+        return found
+
+    def _async_save(
+        self,
+        mode: str,
+        ip: str,
+        fid: str,
+        extra: dict[str, int] | None = None,
+    ) -> FlowResult:
+        """写回配置条目并重载集成，让新通道立即生效."""
+        entry = self.entry
+        data = dict(entry.data)
+        data[CONF_CONTROL_MODE] = mode
+        data[CONF_DEVICE_IP] = ip or ""
+        data[CONF_FID] = fid or ""
+        if extra:
+            data.update(extra)
+        self.hass.config_entries.async_update_entry(entry, data=data)
+        self.hass.async_create_task(
+            self.hass.config_entries.async_reload(entry.entry_id)
+        )
+        _LOGGER.info(
+            "控制方式已更新：%s｜%s｜IP %s",
+            entry.title,
+            "本地控制" if mode == CONTROL_MODE_LOCAL else "云端控制",
+            ip or "未填写",
+        )
+        return self.async_create_entry(title="", data={})
+
+
+def _entry_label(data: dict[str, Any]) -> str:
+    """选项界面里显示设备：别名｜品类｜型号."""
+    alias = str(data.get(CONF_ALIAS) or "").strip() or "未命名设备"
+    kind = str(data.get(CONF_DEVICE_TYPE) or "").strip() or "未知类型"
+    model = str(data.get(CONF_MODEL) or "").strip() or "未知型号"
+    return f"{alias}｜{kind}｜{model}"
+
+
+def _clamp(value: Any, low: int, high: int) -> int:
+    """把用户填的下标 / 值收进合法区间，避免脏数据下发到云端."""
+    try:
+        number = int(value)
+    except (TypeError, ValueError):
+        return low
+    return max(low, min(high, number))
+
+
+def _probe_note_for(guess_ip: str, found: list[dict[str, Any]]) -> str:
+    """首屏提示：这个 IP 有没有探到."""
+    if not guess_ip:
+        return ""
+    hit = next((item for item in found if item.get("ip") == guess_ip), None)
+    if hit is None:
+        return f"⚠️ {guess_ip} 暂未探测到应答，请核对 IP 后提交（提交时会重试 3 次）。"
+    fid = str(hit.get("fid") or "")
+    tail = f"，fId …{fid[-8:]}" if fid else ""
+    return f"✅ {guess_ip} 已探测到{tail}。"
+
+
+def _describe_found(found: list[dict[str, Any]] | None, note: str) -> str:
+    """探测结果的中文描述（配置流程与选项流程共用）."""
+    lines: list[str] = []
+    if not found:
+        lines.append("⚠️ 未探测到热水器：局域网里没有收到 7799 应答或广播。")
+        lines.append(
+            "请确认浴控器已绑定、HA 与热水器在同一网段；"
+            "也可以直接填热水器 IP 后提交（会再探测 3 次）。"
+        )
+    else:
+        lines.append(f"✅ 已探测到 {len(found)} 台设备：")
+        for item in found:
+            fid = str(item.get("fid") or "")
+            suffix = f"，fId …{fid[-8:]}" if fid else "，fId 未知"
+            lines.append(f"• {item.get('ip')}{suffix}")
+        lines.append("已按探测结果预填，可改成别的 IP 再提交。")
+    if note:
+        lines.extend(["", note])
+    return "\n".join(lines)
