@@ -144,6 +144,7 @@ mod(
     CONF_PORT="port",
     CONF_USERNAME="username",
     Platform=Platform,
+    UnitOfVolume=types.SimpleNamespace(CUBIC_METERS="m³"),
 )
 mod("homeassistant.core", HomeAssistant=object, callback=lambda func: func)
 mod("homeassistant.data_entry_flow", FlowResult=dict)
@@ -156,6 +157,10 @@ mod("homeassistant.helpers.dispatcher", async_dispatcher_send=lambda *a, **k: No
     async_dispatcher_connect=lambda *a, **k: (lambda: None))
 mod("homeassistant.helpers.entity_platform", AddEntitiesCallback=object)
 mod(
+    "homeassistant.helpers.entity",
+    EntityCategory=types.SimpleNamespace(DIAGNOSTIC="diagnostic"),
+)
+mod(
     "homeassistant.helpers.selector",
     TextSelector=lambda config=None: ("text_selector", config),
     TextSelectorConfig=lambda **kwargs: kwargs,
@@ -165,6 +170,14 @@ mod("homeassistant.config_entries", ConfigFlow=_FakeConfigFlowBase, ConfigEntry=
     OptionsFlow=_FakeOptionsFlowBase)
 mod("homeassistant.components")
 mod("homeassistant.components.switch", SwitchEntity=object)
+mod(
+    "homeassistant.components.sensor",
+    SensorEntity=object,
+    SensorDeviceClass=types.SimpleNamespace(
+        TEMPERATURE="temperature", VOLUME="volume", GAS="gas"
+    ),
+    SensorStateClass=types.SimpleNamespace(MEASUREMENT="measurement", TOTAL_INCREASING="total_increasing"),
+)
 
 
 class _FakeClient:
@@ -248,6 +261,7 @@ sys.modules["vw"] = core
 _spec.loader.exec_module(core)
 
 switch_mod = load("vw.switch", ROOT / "switch.py")
+sensor_mod = load("vw.sensor", ROOT / "sensor.py")
 mqtt_mod = load("vw.mqtt_client_real", ROOT / "mqtt_client.py")
 
 # ================================================================ 1. 帧编解码
@@ -1175,6 +1189,35 @@ async def scoping_tests():
         client_a.topics["mode_cmd"] == topics_a["mode_cmd"]
         and client_a.topics["temp_cmd"] == topics_a["temp_cmd"],
         client_a.topics,
+    )
+
+    # 设备页的「MQTT 主题」诊断实体：完整主题清单
+    topic_entity = sensor_mod.VanwardMqttTopicSensor(
+        FakeHass2(),
+        "entry-a",
+        {},
+        {
+            **HEATER,
+            const.CONF_DEVICE_ID: "aaaaaa111111",
+            "host": "192.168.1.10",
+            "port": 1883,
+        },
+        topics_a,
+    )
+    attrs = topic_entity.extra_state_attributes
+    check(
+        "11-13 MQTT 主题实体显示 broker 与尾号",
+        topic_entity._attr_native_value == "192.168.1.10:1883"
+        and attrs["topic_suffix"] == "111111",
+        (topic_entity._attr_native_value, attrs.get("topic_suffix")),
+    )
+    check(
+        "11-14 MQTT 主题实体列出命令与 9 个状态主题",
+        attrs["temperature_command_topic"] == topics_a["temp_cmd"]
+        and attrs["mode_command_topic"] == topics_a["mode_cmd"]
+        and len(attrs["sensor_state_topics"]) == 9
+        and all(attrs["sensor_state_topics"].values()),
+        attrs,
     )
 
 

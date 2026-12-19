@@ -14,13 +14,23 @@ from homeassistant.components.sensor import (
     SensorStateClass,
 )
 from homeassistant.config_entries import ConfigEntry
-from homeassistant.const import UnitOfVolume
+from homeassistant.const import CONF_HOST, CONF_PORT, UnitOfVolume
 from homeassistant.core import HomeAssistant, callback
+from homeassistant.helpers.entity import EntityCategory
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from homeassistant.helpers.dispatcher import async_dispatcher_connect
 
 from . import DOMAIN, entity_unique_id
-from .const import CONF_ALIAS, CONF_DEVICE_TYPE, CONF_DEVICE_IP, CONF_FID, CONF_MODEL, CONTROL_MODE_LOCAL
+from .const import (
+    CONF_ALIAS,
+    CONF_DEVICE_TYPE,
+    CONF_DEVICE_IP,
+    CONF_FID,
+    CONF_MODEL,
+    CONTROL_MODE_LOCAL,
+    MQTT_SENSOR_KEYS,
+    mqtt_tail,
+)
 from .mqtt_client import signal_state_update
 
 _LOGGER = logging.getLogger(__name__)
@@ -49,21 +59,31 @@ async def async_setup_entry(
         return
 
     args = (hass, entry.entry_id, data["device_info"], data["entry_data"])
-    async_add_entities(
-        [
-            VanwardSwitchSensor(*args),
-            VanwardSetTempSensor(*args),
-            VanwardCurrentTempSensor(*args),
-            VanwardInletTempSensor(*args),
-            VanwardCruiseModeSensor(*args),
-            VanwardRealTimeWaterSensor(*args),
-            VanwardTotalWaterSensor(*args),
-            VanwardRealTimeGasSensor(*args),
-            VanwardTotalGasSensor(*args),
-            VanwardFanSensor(*args),
-            VanwardChannelSensor(*args, control_mode=data["control_mode"]),
-        ]
-    )
+    entities = [
+        VanwardSwitchSensor(*args),
+        VanwardSetTempSensor(*args),
+        VanwardCurrentTempSensor(*args),
+        VanwardInletTempSensor(*args),
+        VanwardCruiseModeSensor(*args),
+        VanwardRealTimeWaterSensor(*args),
+        VanwardTotalWaterSensor(*args),
+        VanwardRealTimeGasSensor(*args),
+        VanwardTotalGasSensor(*args),
+        VanwardFanSensor(*args),
+        VanwardChannelSensor(*args, control_mode=data["control_mode"]),
+    ]
+    # 配了 MQTT 才显示这张「主题说明书」，挂在同一台设备下方便随时查
+    if data.get("mqtt_client") is not None:
+        entities.append(
+            VanwardMqttTopicSensor(
+                hass,
+                entry.entry_id,
+                data["device_info"],
+                data["entry_data"],
+                data.get("mqtt_topics") or {},
+            )
+        )
+    async_add_entities(entities)
 
 
 class VanwardBaseSensor(SensorEntity):
@@ -322,6 +342,64 @@ class VanwardChannelSensor(VanwardBaseSensor):
         if source:
             self._attr_native_value = "本地控制" if source == "local" else "云端控制"
             self.async_write_ha_state()
+
+
+class VanwardMqttTopicSensor(SensorEntity):
+    """MQTT 主题说明书：配了 MQTT 时在设备页显示完整主题配置."""
+
+    _attr_should_poll = False
+    _attr_has_entity_name = False
+    _attr_name = "MQTT 主题"
+    _attr_icon = "mdi:mqtt"
+    _attr_entity_category = EntityCategory.DIAGNOSTIC
+
+    def __init__(self, hass, entry_id, device_info, entry_data, topics: dict):
+        """Initialize."""
+        self.hass = hass
+        self._entry_id = entry_id
+        self._entry_data = entry_data
+        self._topics = dict(topics or {})
+        self._attr_unique_id = entity_unique_id(entry_data, "mqtt_topics")
+        self._attr_device_info = device_info
+        host = str(entry_data.get(CONF_HOST) or "")
+        port = entry_data.get(CONF_PORT)
+        self._attr_native_value = f"{host}:{port}" if host else "未配置"
+
+    @property
+    def extra_state_attributes(self) -> dict:
+        """完整主题清单：命令、状态、订阅与旧主题清理."""
+        topics = self._topics
+        sensor_topics = {
+            key: topics.get(f"sensor_{key}", "") for key in MQTT_SENSOR_KEYS
+        }
+        return {
+            "broker": self._attr_native_value,
+            "topic_suffix": mqtt_tail(self._entry_data),
+            "temperature_command_topic": topics.get("temp_cmd", ""),
+            "temperature_state_topic": topics.get("temp_cmd", ""),
+            "mode_command_topic": topics.get("mode_cmd", ""),
+            "mode_state_topic": topics.get("mode_cmd", ""),
+            "switch_command_topics": [
+                topics.get("switch_38", ""),
+                topics.get("switch_42", ""),
+            ],
+            "sensor_state_topics": sensor_topics,
+            "subscribed_topics": [
+                topics.get("temp_cmd", ""),
+                topics.get("mode_cmd", ""),
+                topics.get("switch_38", ""),
+                topics.get("switch_42", ""),
+            ],
+            "discovery_topics": [
+                f"homeassistant/climate/wanghe_{mqtt_tail(self._entry_data)}/config",
+                *[
+                    f"homeassistant/sensor/wanghe_sensor_{key}_{mqtt_tail(self._entry_data)}/config"
+                    for key in MQTT_SENSOR_KEYS
+                ],
+            ],
+            "legacy_cleanup": "升级时自动清空旧固定主题的 retained 发现配置",
+            "note": "每台设备的主题都带 DeviceId 末 6 位，多台同时开 MQTT 互不覆盖",
+        }
 
 
 class VanwardCloudStatusSensor(SensorEntity):
