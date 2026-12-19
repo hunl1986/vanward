@@ -805,19 +805,20 @@ class VanwardWSClient:
         if self._write_status is None:
             _LOGGER.warning("还没收到设备状态，指令已忽略（等下一次状态推送后重试）")
             return False
+        if index < 0 or index >= len(self._write_status):
+            _LOGGER.warning("状态下标 %s 超出设备状态长度 %s，已忽略", index, len(self._write_status))
+            return False
         ws = self._ws
         if ws is None or ws.closed:
             _LOGGER.warning("万和云未连接，指令已忽略")
             return False
 
         async with self._send_lock:
-            self._write_status[index] = int(value)
+            new_status = list(self._write_status)
+            new_status[index] = int(value)
             mirror = _MIRROR.get(index)
-            if mirror is not None and self._read_status is not None:
-                self._read_status[mirror] = int(value)
-
             payload = {
-                "Status": list(self._write_status),
+                "Status": new_status,
                 "Id": self._device_id,
                 "MsgId": 1,
                 "Timestamp": int(time.time()),
@@ -829,6 +830,10 @@ class VanwardWSClient:
             except Exception as err:  # noqa: BLE001 - 发送失败等重连
                 _LOGGER.error("写设备状态失败：%s", err)
                 return False
+            # 只有发送成功才改缓存，失败时保持原状态等重试
+            self._write_status = new_status
+            if mirror is not None and self._read_status is not None:
+                self._read_status[mirror] = int(value)
 
         # 触发一次的标记用完就清掉，避免下次改温度又触发一次巡航
         if index == 9:
