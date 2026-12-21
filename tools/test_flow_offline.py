@@ -135,7 +135,7 @@ class _FakeOptionsFlowBase:
         return {"type": "create_entry", "title": title, "data": data}
 
 
-Platform = types.SimpleNamespace(CLIMATE="climate", SENSOR="sensor", BUTTON="button", SELECT="select", SWITCH="switch")
+Platform = types.SimpleNamespace(CLIMATE="climate", SENSOR="sensor", BUTTON="button", SELECT="select", SWITCH="switch", NUMBER="number")
 
 mod("homeassistant")
 mod(
@@ -167,19 +167,34 @@ mod(
     TextSelector=lambda config=None: ("text_selector", config),
     TextSelectorConfig=lambda **kwargs: kwargs,
     TextSelectorType=types.SimpleNamespace(PASSWORD="password", TEXT="text"),
+    SelectSelector=lambda config=None: ("select_selector", config),
+    SelectSelectorConfig=lambda **kwargs: types.SimpleNamespace(**kwargs),
+    SelectOptionDict=lambda **kwargs: kwargs,
 )
 mod("homeassistant.config_entries", ConfigFlow=_FakeConfigFlowBase, ConfigEntry=object,
     OptionsFlow=_FakeOptionsFlowBase)
 mod("homeassistant.components")
 mod("homeassistant.components.switch", SwitchEntity=object)
+class _EnumStub(types.SimpleNamespace):
+    """桩：既当枚举取属性，又能在实例化时原样返回字符串."""
+
+    def __call__(self, value):
+        return value
+
+
 mod(
     "homeassistant.components.sensor",
     SensorEntity=object,
-    SensorDeviceClass=types.SimpleNamespace(
-        TEMPERATURE="temperature", VOLUME="volume", GAS="gas"
+    SensorDeviceClass=_EnumStub(
+        TEMPERATURE="temperature", VOLUME="volume", GAS="gas",
+        PRESSURE="pressure", HUMIDITY="humidity",
     ),
-    SensorStateClass=types.SimpleNamespace(MEASUREMENT="measurement", TOTAL_INCREASING="total_increasing"),
+    SensorStateClass=_EnumStub(MEASUREMENT="measurement", TOTAL_INCREASING="total_increasing"),
 )
+# 1.4.0 新增：档案实体会用到 select / number / button 三个平台
+mod("homeassistant.components.select", SelectEntity=object)
+mod("homeassistant.components.number", NumberEntity=object, NumberMode=types.SimpleNamespace(AUTO="auto", BOX="box", SLIDER="slider"), NumberDeviceClass=_EnumStub(TEMPERATURE="temperature"))
+mod("homeassistant.components.button", ButtonEntity=object)
 
 
 class _FakeClient:
@@ -266,6 +281,8 @@ _spec.loader.exec_module(core)
 switch_mod = load("vw.switch", ROOT / "switch.py")
 sensor_mod = load("vw.sensor", ROOT / "sensor.py")
 mqtt_mod = load("vw.mqtt_client_real", ROOT / "mqtt_client.py")
+profile_mod = load("vw.device_profile", ROOT / "device_profile.py")
+profile_entities = load("vw.profile_entities", ROOT / "profile_entities.py")
 
 # ================================================================ 1. 帧编解码
 frame = local.encode_frame(local.FRAME_CONTROL, {"fId": "abc", "Status": [0, 1, 48]}, token=7)
@@ -374,9 +391,27 @@ cf.discover_devices = lambda ip_hint="", timeout=6.0: [{"ip": "192.168.1.11", "f
 cf.probe_device = lambda ip, timeout=3.0: {"online": True, "fid": "3159f685ea51417286c47a77fc4e9557", "status": LONG, "rtt": 12}
 
 
+class _FakeFlowConfigEntries:
+    def __init__(self, entries=None):
+        self.entries = list(entries or [])
+
+    def async_entries(self, domain):
+        return list(self.entries)
+
+
 class _FakeHass:
+    def __init__(self, entries=None):
+        self.data = {}
+        self.config_entries = _FakeFlowConfigEntries(entries)
+        self.tasks = []
+
     async def async_add_executor_job(self, func, *args):
         return func(*args)
+
+    def async_create_task(self, coro):
+        task = asyncio.ensure_future(coro)
+        self.tasks.append(task)
+        return task
 
 
 def new_flow():
@@ -463,11 +498,12 @@ async def flow_tests():
     res = await flow.async_step_device({const.CONF_DEVICE_ID: HEATER[const.CONF_DEVICE_ID], const.CONF_CONTROL_MODE: MODE_LOCAL})
     check("4-20 热水器本地进入 local_ip 屏", res["step_id"] == "local_ip", res["step_id"])
     check("4-21 探测结果写进提示", "192.168.1.11" in res["placeholders"].get("found", ""), res["placeholders"])
-    ip_marker = list(res["schema"].schema)[0]
-    fid_marker = list(res["schema"].schema)[1]
+    markers = {m.key: m for m in res["schema"].schema}
+    ip_marker = markers[const.CONF_DEVICE_IP]
+    fid_marker = markers[const.CONF_FID]
     check("4-22 IP 预填探测值", ip_marker.default == "192.168.1.11", ip_marker.default)
     check("4-23 fId 预填探测值", fid_marker.default.startswith("3159f685"), fid_marker.default)
-    force_marker = list(res["schema"].schema)[2]
+    force_marker = markers["force"]
     check("4-23a「无应答也保存」默认勾选", force_marker.key == "force" and force_marker.default is True, (force_marker.key, force_marker.default))
     found_text = res["placeholders"].get("found", "")
     check("4-23b 首屏标注「已探测到」", found_text.startswith("✅") and "已探测到" in found_text and "192.168.1.11" in found_text, found_text)
@@ -511,6 +547,22 @@ async def flow_tests():
     check("4-29 本地条目写入 IP", res["data"].get(const.CONF_DEVICE_IP) == "192.168.1.11", res["data"].get(const.CONF_DEVICE_IP))
     check("4-30 本地条目自动带出 fId", res["data"].get(const.CONF_FID).startswith("3159f685"), res["data"].get(const.CONF_FID))
 
+    # 下拉框默认选中探测结果时，手改 IP 仍以手填值为准
+    res = await flow2.async_step_local_ip(
+        {
+            cf._PICKED_DEVICE: "192.168.1.11|3159f685ea51417286c47a77fc4e9557",
+            const.CONF_DEVICE_IP: "192.168.1.60",
+            const.CONF_FID: "",
+            "force": False,
+        }
+    )
+    check(
+        "4-31 手改 IP 不被下拉框默认选项覆盖",
+        res["step_id"] == "mqtt"
+        and flow2._device.get(const.CONF_DEVICE_IP) == "192.168.1.60",
+        (res.get("step_id"), flow2._device.get(const.CONF_DEVICE_IP)),
+    )
+
 
 # ================================================================ 5. 本地客户端下发
 class FakeSock:
@@ -533,7 +585,6 @@ async def client_tests():
     client = local.VanwardLocalClient(FakeHass2(), device_ip="192.168.1.11", fid="3159f685ea51417286c47a77fc4e9557")
     client._sock = FakeSock()
     client._dispatch = lambda state: None
-    client._publish_mqtt = lambda state: None
 
     # 没有状态时：先发查询，等一小会儿仍无应答就不下发控制帧
     old_wait = local.STATUS_WAIT_TIMEOUT
@@ -582,7 +633,6 @@ async def client_tests():
     # 认领规则：fId 未知但知道 IP 时，别的设备的广播不能认领（多设备防串台）
     snooper = local.VanwardLocalClient(FakeHass2(), device_ip="192.168.1.11", fid="")
     snooper._dispatch = lambda state: None
-    snooper._publish_mqtt = lambda state: None
     other = local.encode_frame(local.FRAME_STATUS, {"fId": "f" * 32, "Status": [0, 1, 48, 42] + [0] * 43}, token=3)
     snooper._handle_datagram(other, ("192.168.1.99", 7799))
     check("5-12 其它 IP 的广播不认领", snooper.status is None and snooper.fid == "", (snooper.status, snooper.fid))
@@ -594,7 +644,6 @@ async def client_tests():
         FakeHass2(), device_ip="192.168.1.11", fid="a" * 32
     )
     known._dispatch = lambda state: None
-    known._publish_mqtt = lambda state: None
     no_fid = local.encode_frame(
         local.FRAME_STATUS, {"Status": [0, 1, 48, 42] + [0] * 43}, token=4
     )
@@ -609,6 +658,23 @@ async def client_tests():
         "5-15 已知 fId 时自己 IP 的无 fId 报文仍接受",
         known.status is not None and known.fid == "a" * 32,
         (known.status, known.fid),
+    )
+
+    # 两台都已知 fId：另一台的报文即使来自局域网，也不能写进本条目
+    strict = local.VanwardLocalClient(
+        FakeHass2(), device_ip="192.168.1.11", fid="a" * 32
+    )
+    strict._dispatch = lambda state: None
+    other_fid = local.encode_frame(
+        local.FRAME_STATUS,
+        {"fId": "b" * 32, "Status": [0, 1, 48, 42] + [0] * 43},
+        token=5,
+    )
+    strict._handle_datagram(other_fid, ("192.168.1.12", 7799))
+    check(
+        "5-16 其它 fId 的热水器不会串进本条目",
+        strict.status is None and strict.fid == "a" * 32,
+        (strict.status, strict.fid),
     )
 
 
@@ -665,7 +731,13 @@ def heater_entry(mode=MODE_CLOUD):
 
 async def options_tests():
     cf.discover_devices = lambda ip_hint="", timeout=6.0: [{"ip": "192.168.1.11", "fid": "3159f685ea51417286c47a77fc4e9557", "status": LONG}]
-    cf.probe_device = lambda ip, timeout=3.0: {"online": True, "fid": "3159f685ea51417286c47a77fc4e9557", "status": LONG, "rtt": 9}
+    cf.probe_device = lambda ip, timeout=3.0: {
+        "online": True,
+        # 按 IP 返回真实的 fId：探测结果才是这台设备当前的身份
+        "fid": "b" * 32 if ip == "192.168.1.12" else "3159f685ea51417286c47a77fc4e9557",
+        "status": LONG,
+        "rtt": 9,
+    }
 
     entry = heater_entry(MODE_CLOUD)
     flow = cf.ConfigFlow.async_get_options_flow(entry)
@@ -678,6 +750,11 @@ async def options_tests():
     check("6-2 云端/本地两个选项", set(opts) == {MODE_CLOUD, MODE_LOCAL}, opts)
     check("6-3 默认选当前方式", marker.default == MODE_CLOUD, marker.default)
     check("6-4 描述带当前设备与方式", "客卫热水器" in res["placeholders"]["device"] and res["placeholders"]["current"] == "云端控制", res["placeholders"])
+    check(
+        "6-4a 配置页可选择重新探测 IP",
+        any(getattr(key, "key", None) == const.CONF_REPROBE for key in schema_dict),
+        list(schema_dict),
+    )
 
     # 云端 -> 本地：走 local_ip 屏，探测成功并保存
     res = await flow.async_step_init({const.CONF_CONTROL_MODE: MODE_LOCAL})
@@ -700,6 +777,168 @@ async def options_tests():
     check("6-13 切云端保留 IP 备用", entry2.data.get(const.CONF_DEVICE_IP) == "192.168.1.11", entry2.data.get(const.CONF_DEVICE_IP))
     await asyncio.sleep(0)
     check("6-14 切云端也重载", flow2.hass.config_entries.reloads == ["entry-1"], flow2.hass.config_entries.reloads)
+
+    # 云端 -> 本地：条目里已有 IP / fId，直接复用，不再进探测页
+    res = await flow2.async_step_init({const.CONF_CONTROL_MODE: MODE_LOCAL})
+    check(
+        "6-14a 已有 IP 时切回本地不再探测",
+        res["type"] == "create_entry",
+        (res.get("type"), res.get("step_id")),
+    )
+    check(
+        "6-14b 切回本地保留原 IP / fId",
+        entry2.data.get(const.CONF_CONTROL_MODE) == MODE_LOCAL
+        and entry2.data.get(const.CONF_DEVICE_IP) == "192.168.1.11"
+        and entry2.data.get(const.CONF_FID).startswith("3159f685"),
+        entry2.data,
+    )
+    await asyncio.sleep(0)
+    check(
+        "6-14c 切回本地也直接重载",
+        flow2.hass.config_entries.reloads == ["entry-1", "entry-1"],
+        flow2.hass.config_entries.reloads,
+    )
+
+    # 只有明确勾选「重新探测」才回到 local_ip，给 IP 变更留出口
+    res = await flow2.async_step_init(
+        {const.CONF_CONTROL_MODE: MODE_LOCAL, const.CONF_REPROBE: True}
+    )
+    check("6-14d 勾选重新探测才进 local_ip", res["step_id"] == "local_ip", res["step_id"])
+
+    # 两台热水器：各自条目保存各自的 IP / fId，切换一台不能改到另一台
+    entry3 = FakeEntry({
+        **FAKE_ACCOUNT,
+        const.CONF_DEVICE_ID: "bbbbbb222222",
+        const.CONF_ALIAS: "主卫热水器",
+        const.CONF_MODEL: HEATER[const.CONF_MODEL],
+        const.CONF_SERIES: HEATER[const.CONF_SERIES],
+        const.CONF_SW_VERSION: HEATER[const.CONF_SW_VERSION],
+        const.CONF_DEVICE_TYPE: "热水器",
+        const.CONF_IS_WATER_HEATER: True,
+        const.CONF_CONTROL_MODE: MODE_LOCAL,
+        const.CONF_DEVICE_IP: "192.168.1.12",
+        const.CONF_FID: "b" * 32,
+    })
+    entry3.entry_id = "entry-3"
+    flow_b = cf.ConfigFlow.async_get_options_flow(entry3)
+    flow_b.hass = FakeHass3()
+    await flow_b.async_step_init({const.CONF_CONTROL_MODE: MODE_CLOUD})
+    await flow_b.async_step_init({const.CONF_CONTROL_MODE: MODE_LOCAL})
+    check(
+        "6-14e 第二台保持自己的 IP / fId",
+        entry3.data.get(const.CONF_CONTROL_MODE) == MODE_LOCAL
+        and entry3.data.get(const.CONF_DEVICE_IP) == "192.168.1.12"
+        and entry3.data.get(const.CONF_FID) == "b" * 32,
+        entry3.data,
+    )
+    check(
+        "6-14f 切换第二台不影响第一台",
+        entry2.data.get(const.CONF_DEVICE_IP) == "192.168.1.11"
+        and entry2.data.get(const.CONF_FID).startswith("3159f685"),
+        entry2.data,
+    )
+
+    # 多台探测且条目没有 IP 时，不能默认第一台，必须让用户明确填写
+    old_discover = cf.discover_devices
+    cf.discover_devices = lambda ip_hint="", timeout=6.0: [
+        {"ip": "192.168.1.11", "fid": "3159f685ea51417286c47a77fc4e9557", "status": LONG},
+        {"ip": "192.168.1.12", "fid": "b" * 32, "status": LONG},
+    ]
+    entry4 = heater_entry(MODE_CLOUD)
+    flow_multi = cf.ConfigFlow.async_get_options_flow(entry4)
+    flow_multi.hass = FakeHass3()
+    res = await flow_multi.async_step_init({const.CONF_CONTROL_MODE: MODE_LOCAL})
+    ip_marker = next(
+        key for key in res["schema"].schema if getattr(key, "key", None) == const.CONF_DEVICE_IP
+    )
+    check(
+        "6-14g 多台且无 IP 时不预填第一台",
+        res["step_id"] == "local_ip" and not ip_marker.default,
+        (res["step_id"], ip_marker.default),
+    )
+    check(
+        "6-14h 多台探测提示从下拉框选择本台",
+        "检测到多台热水器" in res["placeholders"]["found"]
+        and "下拉框" in res["placeholders"]["found"],
+        res["placeholders"]["found"],
+    )
+    multi_markers = {
+        getattr(key, "key", None): key for key in res["schema"].schema
+    }
+    pick_marker = multi_markers.get(cf._PICKED_DEVICE)
+    check(
+        "6-14i 多台探测给出设备下拉框",
+        pick_marker is not None,
+        list(multi_markers),
+    )
+    check(
+        "6-14j 多台且无 IP 时下拉框不预选第一台",
+        pick_marker is not None and pick_marker.default == cf._PICK_MANUAL,
+        getattr(pick_marker, "default", None),
+    )
+    selector = res["schema"].schema[pick_marker] if pick_marker is not None else None
+    pick_options = list(selector[1].options) if selector else []
+    check(
+        "6-14k 下拉框列出手动填写和两台设备",
+        len(pick_options) == 3
+        and any(
+            "192.168.1.11" in str(item.get("label", "")) for item in pick_options
+        )
+        and any(
+            "192.168.1.12" in str(item.get("label", "")) for item in pick_options
+        ),
+        pick_options,
+    )
+    second_pick = next(
+        (
+            item["value"]
+            for item in pick_options
+            if "192.168.1.12" in str(item.get("label", ""))
+        ),
+        "",
+    )
+    res = await flow_multi.async_step_local_ip(
+        {
+            cf._PICKED_DEVICE: second_pick,
+            const.CONF_DEVICE_IP: "",
+            const.CONF_FID: "",
+            "force": False,
+        }
+    )
+    check(
+        "6-14l 选中第二台后自动使用它的 IP / fId",
+        res["type"] == "create_entry"
+        and entry4.data.get(const.CONF_DEVICE_IP) == "192.168.1.12"
+        and entry4.data.get(const.CONF_FID) == "b" * 32,
+        (res.get("type"), entry4.data),
+    )
+
+    # 已有 IP 时重新探测：以本条目原 IP 为基准，默认选中同一台，不跳到第一台
+    entry_ip = heater_entry(MODE_LOCAL)
+    entry_ip.data[const.CONF_DEVICE_IP] = "192.168.1.12"
+    entry_ip.data[const.CONF_FID] = "b" * 32
+    flow_ip = cf.ConfigFlow.async_get_options_flow(entry_ip)
+    flow_ip.hass = FakeHass3()
+    res = await flow_ip.async_step_init(
+        {const.CONF_CONTROL_MODE: MODE_LOCAL, const.CONF_REPROBE: True}
+    )
+    markers_ip = {getattr(key, "key", None): key for key in res["schema"].schema}
+    ip_marker = markers_ip.get(const.CONF_DEVICE_IP)
+    pick_marker = markers_ip.get(cf._PICKED_DEVICE)
+    check(
+        "6-14m 重新探测仍以本条目原 IP 为基准",
+        res["step_id"] == "local_ip"
+        and ip_marker is not None
+        and ip_marker.default == "192.168.1.12"
+        and pick_marker is not None
+        and "192.168.1.12" in str(pick_marker.default),
+        (
+            res.get("step_id"),
+            getattr(ip_marker, "default", None),
+            getattr(pick_marker, "default", None),
+        ),
+    )
+    cf.discover_devices = old_discover
 
     # 非热水器：只给云端选项
     hood_entry = FakeEntry({
@@ -867,13 +1106,20 @@ class RecordingClient:
         self.connected = True
         self.written = []
         self.indexed = []
+        self.cache_flags = []
 
-    async def async_write_status(self, status):
+    @property
+    def available(self):
+        return self.connected
+
+    async def async_write_status(self, status, *, update_cache=True):
         self.written.append(list(status))
+        self.cache_flags.append(update_cache)
         return True
 
-    async def async_set_status_index(self, index, value):
+    async def async_set_status_index(self, index, value, *, update_cache=True):
         self.indexed.append((index, value))
+        self.cache_flags.append(update_cache)
         return True
 
 
@@ -914,6 +1160,38 @@ async def service_tests():
 
     await core.async_handle_set_status(hass, FakeCall({"device_id": "abc123", "index": 1, "value": 0}))
     check("9-6 服务按设备号匹配", ws_client.indexed[-1] == (1, 0), ws_client.indexed)
+    check(
+        "9-6b 非热水器服务下发保留本地缓存同步",
+        ws_client.cache_flags and all(flag is True for flag in ws_client.cache_flags),
+        ws_client.cache_flags,
+    )
+
+    # 显式指定热水器时直接拒绝：读数组和写数组下标不同，不能走通用服务
+    heater_service_client = RecordingClient()
+    hass_heater_service = FakeHassService({
+        "entry-heater": {
+            "entry_data": {
+                const.CONF_DEVICE_ID: "heater1",
+                const.CONF_IS_WATER_HEATER: True,
+            },
+            "ws_client": heater_service_client,
+        }
+    })
+    raised = False
+    try:
+        await core.async_handle_set_status(
+            hass_heater_service,
+            FakeCall({"entry_id": "entry-heater", "index": 1, "value": 1}),
+        )
+    except core.HomeAssistantError:
+        raised = True
+    check(
+        "9-6c 热水器通用服务被拒绝，避免写坏数组",
+        raised
+        and not heater_service_client.indexed
+        and not heater_service_client.written,
+        (raised, heater_service_client.indexed, heater_service_client.written),
+    )
 
     # 不填目标时只动非热水器，避免误写热水器数组
     hood_client = RecordingClient()
@@ -1031,6 +1309,65 @@ async def switch_tests():
     check("10-9 云端未连接时不抛异常", entity3._attr_is_on is None, entity3._attr_is_on)
     check("10-9a 云端客户端为空时实体不可用", entity3.available is False, entity3.available)
 
+    # 热水器云端零冷水开关：单巡航 bit7 / 水增压 bit5，低 4 位模式不参与判断
+    class CruiseClient:
+        def __init__(self):
+            self.connected = True
+            self.calls = []
+
+        @property
+        def available(self):
+            return self.connected
+
+        async def async_set_single_cruise(self, on):
+            self.calls.append(("single", on))
+            return True
+
+        async def async_set_boost(self, on):
+            self.calls.append(("boost", on))
+            return True
+
+    cruise_client = CruiseClient()
+    cruise_data = {"entry_data": {const.CONF_DEVICE_ID: "cruise123"}}
+    single = switch_mod.VanwardFlagSwitch(
+        FakeHass3(), cruise_client, None, {}, cruise_data["entry_data"],
+        "entry-cruise", MODE_CLOUD, "单巡航", "single_cruise",
+        local.FLAG_SINGLE_CRUISE, "mdi:sync",
+    )
+    boost = switch_mod.VanwardFlagSwitch(
+        FakeHass3(), cruise_client, None, {}, cruise_data["entry_data"],
+        "entry-cruise", MODE_CLOUD, "水增压", "boost",
+        local.FLAG_BOOST, "mdi:water-booster",
+    )
+    single_writes = []
+    single.async_write_ha_state = lambda: single_writes.append(True)
+    boost.async_write_ha_state = lambda: None
+
+    single._handle_state_update({"source": "cloud", "cruise_mode_code": 0x80})
+    check("10-9b 云端单巡航按 bit7 回读", single._attr_is_on is True, single._attr_is_on)
+    single._handle_state_update({"source": "cloud", "cruise_mode_code": 0x00})
+    check("10-9c 云端单巡航 bit7 清 0 后关闭", single._attr_is_on is False, single._attr_is_on)
+    before = len(single_writes)
+    single._handle_state_update({"source": "cloud", "cruise_mode_code": 0x00})
+    check(
+        "10-9c2 状态没变也刷新一次可用性",
+        len(single_writes) == before + 1,
+        (before, len(single_writes)),
+    )
+    boost._handle_state_update({"source": "cloud", "cruise_mode_code": 0xA0})
+    check("10-9d 云端水增压按 bit5 回读", boost._attr_is_on is True, boost._attr_is_on)
+    boost._handle_state_update({"source": "cloud", "cruise_mode_code": 0x80})
+    check("10-9e 云端水增压 bit5 清 0 后关闭", boost._attr_is_on is False, boost._attr_is_on)
+
+    await single.async_turn_on()
+    await single.async_turn_off()
+    await boost.async_turn_on()
+    check(
+        "10-9f 云端零冷水开关走各自方法",
+        cruise_client.calls == [("single", True), ("single", False), ("boost", True)],
+        cruise_client.calls,
+    )
+
     # 烟机：10 项短控制帧（网页实测格式）
     hood_ws = object.__new__(ws.VanwardWSClient)
     hood_ws._read_status = [0, 1, 1, 0, 0, 2, 4, 0, 1] + [0] * 18
@@ -1065,6 +1402,19 @@ async def switch_tests():
         sent[-1] == ([0] * 27, True),
         sent[-1],
     )
+    hood_ws._read_status = [0, 1] + [0] * 25
+    await hood_ws.async_set_range_hood(power=0)
+    check(
+        "10-13a2 显式 power=0 也走完整数组关机",
+        sent[-1] == ([0] * 27, True),
+        sent[-1],
+    )
+    check(
+        "10-13a3 非法控制字段不会抛异常",
+        hood_ws.range_hood_command(speed="fast") == [],
+        hood_ws.range_hood_command(speed="fast"),
+    )
+    hood_ws._read_status = [0, 0] + [0] * 25
 
     # 关机门禁：没显式开机时，其它功能必须先开机
     before = len(sent)
@@ -1093,6 +1443,10 @@ async def switch_tests():
         def __init__(self):
             self.connected = True
             self.calls = []
+
+        @property
+        def available(self):
+            return self.connected
 
         async def async_set_range_hood_power(self, on):
             self.calls.append(("power", on))
@@ -1164,8 +1518,12 @@ async def scoping_tests():
     # 可用性：启动即算可用（不因「还没收到第一帧」显示不可用）
     local_client._running = True
     local_client._sock = FakeSock()
+    local_client._started_at = time.time()
     local_client.last_seen = 0
     check("11-4 刚启动没状态也显示可用", local_client.available is True, local_client.available)
+    local_client._started_at = time.time() - 999
+    check("11-4b 启动超时仍无首帧判离线", local_client.available is False, local_client.available)
+    local_client._started_at = time.time()
     local_client.last_seen = time.time() - 999
     check("11-5 超时后判离线", local_client.available is False, local_client.available)
     local_client._running = False
@@ -1227,18 +1585,14 @@ async def scoping_tests():
         (config_a.get("mode_command_topic"), config_a.get("mode_state_topic")),
     )
 
-    # 本地客户端发布状态：只写自己的主题
+    # 本地 / 云端状态都走同一个发布器：只写自己的状态主题，不碰命令主题
     publisher_a = RecordingMqtt()
-    local_a = local.VanwardLocalClient(
-        FakeHass2(), entry_id="entry-a", mqtt_publisher=publisher_a.publish,
-        topics=topics_a,
-    )
-    local_a._publish_mqtt(
+    core.mqtt_state_publisher(publisher_a, topics_a)(
         {"switch": "打开", "power": True, "set_temp": 45, "current_temp": 41}
     )
     pub_topics = [topic for topic, _ in publisher_a.published]
     check(
-        "11-11 本地状态发布只写状态主题，不碰命令主题",
+        "11-11 状态发布只写状态主题，不碰命令主题",
         bool(pub_topics)
         and all("111111" in topic for topic in pub_topics)
         and not any("222222" in topic for topic in pub_topics)
@@ -1274,6 +1628,29 @@ async def scoping_tests():
         client_a.topics,
     )
 
+    # retained 命令不能在重载 / 云端切本地时重放，否则旧 heat 会把热水器打开
+    loop_calls = []
+    client_a.hass = types.SimpleNamespace(
+        loop=types.SimpleNamespace(
+            call_soon_threadsafe=lambda *args: loop_calls.append(args)
+        )
+    )
+    retained = types.SimpleNamespace(
+        topic=topics_a["mode_cmd"], payload=b"heat", retain=True
+    )
+    client_a._on_message(None, None, retained)
+    check("11-12a MQTT retained 命令被忽略", loop_calls == [], loop_calls)
+    live = types.SimpleNamespace(
+        topic=topics_a["mode_cmd"], payload=b"heat", retain=False
+    )
+    client_a._on_message(None, None, live)
+    check(
+        "11-12b MQTT 实时命令照常派发",
+        len(loop_calls) == 1
+        and loop_calls[0][2] == mqtt_mod.signal_command_received("entry-a"),
+        loop_calls,
+    )
+
     # 设备页的「MQTT 主题」诊断实体：完整主题清单
     topic_entity = sensor_mod.VanwardMqttTopicSensor(
         FakeHass2(),
@@ -1306,14 +1683,526 @@ async def scoping_tests():
     )
     check(
         "11-15 MQTT 主题清单按中文名逐行列出完整主题",
-        "实时产水（状态）：homeassistant/sensor/wanghe_sensor_sscs_111111/state"
+        "实时水流量（状态）：homeassistant/sensor/wanghe_sensor_sscs_111111/state"
         in attrs["主题清单"]
-        and "实时产水（发现）：homeassistant/sensor/wanghe_sensor_sscs_111111/config"
+        and "实时水流量（发现）：homeassistant/sensor/wanghe_sensor_sscs_111111/config"
         in attrs["主题清单"]
         and "目标温度（状态）：homeassistant/climate/wanghe_111111/state"
         in attrs["主题清单"]
         and len(attrs["主题清单"]) == 27,
         attrs["主题清单"],
+    )
+
+
+# ================================================================ 12. 设备档案
+async def profile_tests():
+    """1.4.0：档案加载 / 匹配 / 写数组重排 / 实体读写."""
+    profiles = profile_mod.load_profiles()
+    check("12-1 内置档案加载", len(profiles) >= 4, [item.id for item in profiles])
+
+    boiler_entry = {
+        const.CONF_DEVICE_TYPE: "燃气壁挂炉",
+        const.CONF_SERIES: "252",
+        const.CONF_MODEL: "L1PB26",
+    }
+    dishwasher_entry = {const.CONF_DEVICE_TYPE: "洗碗机", const.CONF_SERIES: "511"}
+    purifier_entry = {const.CONF_DEVICE_TYPE: "净水器"}
+    unknown_entry = {const.CONF_DEVICE_TYPE: "电热水器"}
+
+    boiler = profile_mod.match_profile(boiler_entry, profiles)
+    dishwasher = profile_mod.match_profile(dishwasher_entry, profiles)
+    purifier = profile_mod.match_profile(purifier_entry, profiles)
+    check(
+        "12-2 按品类 / 系列匹配档案",
+        boiler is not None and boiler.id == "boiler_252"
+        and dishwasher is not None and dishwasher.id == "dishwasher_511"
+        and purifier is not None and purifier.id == "purifier_483",
+        (boiler and boiler.id, dishwasher and dishwasher.id, purifier and purifier.id),
+    )
+    check(
+        "12-3 未收录品类不硬套档案",
+        profile_mod.match_profile(unknown_entry, profiles) is None,
+    )
+
+    # 壁挂炉回读数组 -> 15 项写数组
+    read = [0] * 44
+    read[0], read[1], read[5] = 0, 1, 1
+    read[12], read[13], read[14], read[15] = 40, 41, 55, 50
+    read[16], read[17], read[18] = 5, 3, 22
+    read[26], read[35], read[36] = 1, 1, 38
+    write = boiler.build_write(read)
+    check(
+        "12-4 壁挂炉写数组按 write_map 重排",
+        write == [1, 40, 55, 0, 3, 1, 1, 0, 0, 0, 0, 0, 0, 1, 38],
+        write,
+    )
+    check(
+        "12-5 洗碗机写数组 7 项",
+        dishwasher.build_write([0, 1, 3, 0, 0, 0, 0, 0, 2, 0, 0, 0, 1]) == [1, 3, 0, 0, 2, 0, 1],
+        dishwasher.build_write([0, 1, 3, 0, 0, 0, 0, 0, 2, 0, 0, 0, 1]),
+    )
+    check(
+        "12-6 净水器冲洗是按钮写 1",
+        purifier.field_by_key("flush").platform == "button"
+        and purifier.field_by_key("flush").write == 1,
+        purifier.field_by_key("flush"),
+    )
+
+    # 档案下发：HTTP 优先，写数组只改目标位
+    client = ws.VanwardWSClient(
+        types.SimpleNamespace(),
+        {const.CONF_DEVICE_ID: "dev1", const.CONF_SERIES: "252", const.CONF_MODEL: "L1"},
+        entry_id="e1",
+    )
+    client._read_status = list(read)
+    sent = []
+
+    async def fake_http(status):
+        sent.append(list(status))
+        return True
+
+    client.async_send_status_http = fake_http
+    ok = await client.async_write_profile(boiler, 1, 45)
+    check(
+        "12-7 档案下发走 HTTP 且只改目标位",
+        ok and len(sent) == 1 and len(sent[0]) == 15
+        and sent[0][1] == 45 and sent[0][0] == 1 and sent[0][14] == 38,
+        sent,
+    )
+
+    # HTTP 失败回退 websocket 整包
+    client2 = ws.VanwardWSClient(
+        types.SimpleNamespace(),
+        {const.CONF_DEVICE_ID: "dev2", const.CONF_SERIES: "252"},
+        entry_id="e2",
+    )
+    client2._read_status = list(read)
+    sent2 = []
+
+    async def fail_http(status):
+        return False
+
+    async def fake_ws(status, *, update_cache, http_fallback=True):
+        sent2.append((list(status), update_cache, http_fallback))
+        return True
+
+    client2.async_send_status_http = fail_http
+    client2._async_send_update = fake_ws
+    ok2 = await client2.async_write_profile(boiler, 2, 60)
+    check(
+        "12-8 HTTP 失败回退 websocket 且不改缓存",
+        ok2 and sent2 and sent2[0][1] is False and sent2[0][2] is False
+        and sent2[0][0][2] == 60,
+        sent2,
+    )
+    check(
+        "12-9 越界写下标被拒绝",
+        await client2.async_write_profile(boiler, 99, 1) is False,
+    )
+
+    # 实体：电源 / 下拉 / 数值 / 传感器
+    data = {
+        "ws_client": client,
+        "entry_data": {**boiler_entry, const.CONF_DEVICE_ID: "dev1"},
+        "device_info": {},
+    }
+    power = profile_entities.ProfileSwitch(
+        types.SimpleNamespace(), data, "e1", boiler, boiler.field_by_key("power")
+    )
+    power.async_write_ha_state = lambda: None  # 桩里没有 HA Entity 基类
+    power._handle_state_update({"raw": list(read)})
+    check("12-10 档案电源开关回读", power.is_on is True, power.is_on)
+    check(
+        "12-11 电源沿用旧 unique_id 避免重复实体",
+        power._attr_unique_id.endswith("_cloud_power"),
+        power._attr_unique_id,
+    )
+    mode = profile_entities.ProfileSelect(
+        types.SimpleNamespace(), data, "e1", boiler, boiler.field_by_key("heat_mode")
+    )
+    mode.async_write_ha_state = lambda: None
+    mode._handle_state_update({"raw": list(read)})
+    check("12-12 档案下拉回读成文案", mode.current_option == "自动", mode.current_option)
+    temp = profile_entities.ProfileNumber(
+        types.SimpleNamespace(), data, "e1", boiler, boiler.field_by_key("bath_set_temp")
+    )
+    temp.async_write_ha_state = lambda: None
+    temp._handle_state_update({"raw": list(read)})
+    check("12-13 档案数值回读", temp.native_value == 40, temp.native_value)
+    gas = profile_entities.ProfileSensor(
+        types.SimpleNamespace(), data, "e1", boiler, boiler.field_by_key("real_time_gas")
+    )
+    gas.async_write_ha_state = lambda: None
+    gas._handle_state_update({"raw": list(read)})
+    check("12-14 传感器倍率换算", gas.native_value == 0, gas.native_value)
+    # __init__.py 里打印档案日志用到这些字段，漏导入会在加载条目时 NameError
+    check(
+        "12-15 入口模块导入了设备字段常量",
+        all(
+            hasattr(core, name)
+            for name in ("CONF_SERIES", "CONF_MODEL", "CONF_DEVICE_TYPE", "CONF_ALIAS")
+        ),
+        [name for name in ("CONF_SERIES", "CONF_MODEL") if not hasattr(core, name)],
+    )
+
+
+# ================================================================ 13. 条目启动冒烟
+class _FakeConfig:
+    def path(self, *parts):
+        return str(Path("C:/tmp") / Path(*parts))
+
+
+class _FakeConfigEntries:
+    def __init__(self):
+        self.platform_calls = []
+
+    async def async_forward_entry_setups(self, entry, platforms):
+        self.platform_calls.append(list(platforms))
+        return True
+
+
+class _FakeSetupHass:
+    def __init__(self):
+        self.data = {}
+        self.config = _FakeConfig()
+        self.config_entries = _FakeConfigEntries()
+
+    async def async_add_executor_job(self, func, *args):
+        return func(*args)
+
+
+class _FakeEntry:
+    entry_id = "hood-entry"
+    title = "CXW-310-L13Q"
+    version = 4
+    data = {
+        # 不填手机号：ws 不启动，冒烟测试只验证装配流程
+        const.CONF_DEVICE_ID: "abcdef123456",
+        const.CONF_ALIAS: "厨房烟机",
+        const.CONF_DEVICE_TYPE: "吸油烟机",
+        const.CONF_MODEL: "CXW-310-L13Q",
+        const.CONF_SERIES: "480",
+        const.CONF_IS_WATER_HEATER: False,
+        const.CONF_CONTROL_MODE: const.CONTROL_MODE_CLOUD,
+    }
+
+    def async_on_unload(self, callback):
+        return None
+
+
+# ================================================================ 14. 账号级单连接 / 复用登录
+class _FakeSessionWS:
+    def __init__(self):
+        self.closed = False
+        self.sent = []
+
+    async def send_bytes(self, data):
+        self.sent.append(data)
+
+    async def close(self):
+        self.closed = True
+
+
+async def shared_account_tests():
+    # 14-1 已有条目时，添加第二台设备不再要求输账号密码
+    existing = FakeEntry({
+        **FAKE_ACCOUNT,
+        const.CONF_ACCOUNT_PASSWORD: "pwd",
+        const.CONF_DEVICE_ID: HEATER[const.CONF_DEVICE_ID],
+        const.CONF_MODEL: HEATER[const.CONF_MODEL],
+    })
+    hass = _FakeHass([existing])
+    flow = cf.ConfigFlow()
+    flow.hass = hass
+    res = await flow.async_step_user(None)
+    check("14-1 已有账号时跳过登录屏", res["step_id"] == "device", res)
+    options = list(res["schema"].schema.values())[0].container
+    check(
+        "14-2 已有设备从下拉框排除",
+        HEATER[const.CONF_DEVICE_ID] not in options
+        and len([key for key in options if not key.startswith("__")]) == 2
+        and "__login_other_account__" in options,
+        options,
+    )
+
+    # 14-3 只剩已添加的设备时回到账号选择，保留「使用其它账号」出口
+    old_fetch = cf.async_fetch_devices
+    async def only_heater(h, uuid, token, domain):
+        return [dict(HEATER)]
+    cf.async_fetch_devices = only_heater
+    try:
+        flow = cf.ConfigFlow()
+        flow.hass = _FakeHass([existing])
+        res = await flow.async_step_user(None)
+    finally:
+        cf.async_fetch_devices = old_fetch
+    check(
+        "14-3 没有新设备时回到账号选择",
+        res["type"] == "form"
+        and res["step_id"] == "account"
+        and "__new_account__" in list(res["schema"].schema.values())[0].container,
+        res,
+    )
+
+    # 14-4 账号会话：同一手机号永远返回同一个会话
+    hass2 = _FakeHass()
+    data = {
+        **FAKE_ACCOUNT,
+        const.CONF_ACCOUNT_PASSWORD: "pwd",
+        const.CONF_DEVICE_ID: HEATER[const.CONF_DEVICE_ID],
+    }
+    session = ws.async_get_account_session(hass2, data)
+    session2 = ws.async_get_account_session(
+        hass2, {**data, const.CONF_DEVICE_ID: HOOD[const.CONF_DEVICE_ID]}
+    )
+    check("14-4 同一账号共用一个会话", session is session2, (session, session2))
+    other = ws.async_get_account_session(
+        hass2, {**data, const.CONF_MOBILE: "13900000000"}
+    )
+    check("14-5 不同账号分开连接", other is not session, other)
+
+    # 14-6 一次登录，两台设备各自拿到自己的状态
+    client_a = ws.VanwardWSClient(hass2, data, entry_id="e1")
+    client_b = ws.VanwardWSClient(
+        hass2,
+        {**data, const.CONF_DEVICE_ID: HOOD[const.CONF_DEVICE_ID]},
+        entry_id="e2",
+    )
+    session.register(client_a)
+    session.register(client_b)
+    session._ws = _FakeSessionWS()
+    sent = []
+    original_send = ws.async_dispatcher_send
+    ws.async_dispatcher_send = (
+        lambda hass, signal, *args: sent.append((signal, args[0] if args else None))
+    )
+    try:
+        login = ws.pack_frame(
+            ws.OP_LOGIN,
+            {
+                "Code": 0,
+                "Devices": [
+                    {
+                        "DeviceId": HEATER[const.CONF_DEVICE_ID],
+                        "Alias": HEATER[const.CONF_ALIAS],
+                        "Product": {
+                            "Model": HEATER[const.CONF_MODEL],
+                            "Series": HEATER[const.CONF_SERIES],
+                            "Type": HEATER[const.CONF_DEVICE_TYPE],
+                        },
+                        "isOnline": True,
+                        "Status": LONG,
+                    },
+                    {
+                        "DeviceId": HOOD[const.CONF_DEVICE_ID],
+                        "Alias": HOOD[const.CONF_ALIAS],
+                        "Product": {
+                            "Model": HOOD[const.CONF_MODEL],
+                            "Series": HOOD[const.CONF_SERIES],
+                            "Type": HOOD[const.CONF_DEVICE_TYPE],
+                        },
+                        "isOnline": True,
+                        "Status": [0, 1, 3, 0, 0, 2, 2, 0, 0, 0],
+                    },
+                ],
+            },
+        )
+        session._handle_frame(login)
+    finally:
+        ws.async_dispatcher_send = original_send
+
+    check("14-6 登录成功标记会话可用", session.available is True and session.connected is True)
+    check(
+        "14-6b 登录成功通知两台设备刷新可用性",
+        "conn_e1" in [item[0] for item in sent]
+        and "conn_e2" in [item[0] for item in sent],
+        sent,
+    )
+    check(
+        "14-7 两台设备各自解析到自己的状态",
+        ("state_e1" in [item[0] for item in sent])
+        and ("state_e2" in [item[0] for item in sent]),
+        sent,
+    )
+    check(
+        "14-8 第二台设备没有另建连接/信号串台",
+        client_b._ws is None
+        and client_b._read_status == [0, 1, 3, 0, 0, 2, 2, 0, 0, 0],
+        (client_b._ws, client_b._read_status),
+    )
+
+    # 14-9 第二条目控制借账号会话发出
+    ok = await client_b.async_set_status_index(1, 5)
+    op, payload, _text = ws.unpack_frame(session._ws.sent[-1])
+    check(
+        "14-9 第二台设备复用唯一连接下发",
+        ok and op == ws.OP_UPDATE and payload.get("Id") == HOOD[const.CONF_DEVICE_ID],
+        (ok, payload),
+    )
+
+    # 14-10 第二条目启动时不自己建连接
+    called = []
+    async def fake_start():
+        called.append(True)
+    original_start = session.async_start
+    session.async_start = fake_start
+    try:
+        client_c = ws.VanwardWSClient(
+            hass2, {**data, const.CONF_DEVICE_ID: "dev-c"}, entry_id="e3"
+        )
+        await client_c.async_start()
+    finally:
+        session.async_start = original_start
+    check(
+        "14-10 第二条目 async_start 只是加入会话",
+        called and client_c._task is None and client_c._session is session,
+        (called, client_c._task),
+    )
+    session.unregister(client_c)
+
+    # 14-11 配置流程优先用会话缓存，完全不重新登录
+    hass3 = _FakeHass([existing])
+    cached = ws.async_get_account_session(hass3, data)
+    cached._devices = [dict(HOOD), dict(HEATER)]
+    async def fail_fetch(*args, **kwargs):
+        raise AssertionError("不应重新拉设备")
+    old_fetch2 = cf.async_fetch_devices
+    cf.async_fetch_devices = fail_fetch
+    try:
+        flow = cf.ConfigFlow()
+        flow.hass = hass3
+        res = await flow.async_step_user(None)
+    finally:
+        cf.async_fetch_devices = old_fetch2
+    check(
+        "14-11 有会话缓存时不重新登录",
+        res["step_id"] == "device"
+        and len(
+            [
+                key
+                for key in list(res["schema"].schema.values())[0].container
+                if not key.startswith("__")
+            ]
+        )
+        == 1,
+        res,
+    )
+
+    # 14-12 设备列表里的“使用其它账号”入口会回到账密登录屏
+    flow2 = cf.ConfigFlow()
+    flow2.hass = _FakeHass([existing])
+    await flow2.async_step_user(None)
+    res2 = await flow2.async_step_device(
+        {const.CONF_DEVICE_ID: "__login_other_account__"}
+    )
+    check(
+        "14-12 选择其它账号回到登录屏",
+        res2["step_id"] == "user" and flow2._force_login,
+        res2,
+    )
+
+
+async def shared_setup_tests():
+    """两条配置条目都启动后，只应存在一个账号会话（一次登录）."""
+    hass = _FakeSetupHass()
+    started = []
+
+    async def fake_start(session):
+        started.append(session)
+
+    original = ws.VanwardAccountSession.async_start
+    ws.VanwardAccountSession.async_start = fake_start
+    try:
+        def make_entry(entry_id, device_id, alias):
+            return types.SimpleNamespace(
+                entry_id=entry_id,
+                title=alias,
+                version=4,
+                async_on_unload=lambda callback: None,
+                data={
+                    const.CONF_MOBILE: "13800000000",
+                    const.CONF_ACCOUNT_PASSWORD: "pwd",
+                    const.CONF_UUID: "uuid-1",
+                    const.CONF_TOKEN: "token-1",
+                    const.CONF_WS_DOMAIN: "rubyusercomet.vanward.com",
+                    const.CONF_DEVICE_ID: device_id,
+                    const.CONF_ALIAS: alias,
+                    const.CONF_DEVICE_TYPE: "吸油烟机",
+                    const.CONF_MODEL: "CXW-1",
+                    const.CONF_SERIES: "J5",
+                    const.CONF_IS_WATER_HEATER: False,
+                    const.CONF_CONTROL_MODE: const.CONTROL_MODE_CLOUD,
+                    const.CONF_POWER_INDEX: 1,
+                    const.CONF_POWER_ON_VALUE: 1,
+                    const.CONF_POWER_OFF_VALUE: 0,
+                },
+            )
+
+        await core.async_setup_entry(hass, make_entry("hood-a", "aaaa1111", "烟机 A"))
+        await core.async_setup_entry(hass, make_entry("hood-b", "bbbb2222", "烟机 B"))
+    finally:
+        ws.VanwardAccountSession.async_start = original
+
+    store = hass.data.get(ws.ACCOUNT_SESSIONS_KEY, {})
+    check("14-13 两条条目共用一个账号会话", len(store) == 1, list(store))
+    session = next(iter(store.values()), None)
+    check(
+        "14-14 两个条目都挂在同一会话上",
+        session is not None and len(session._members) == 2,
+        getattr(session, "_members", None),
+    )
+
+
+async def setup_smoke_tests():
+    """跑一遍 async_setup_entry，抓 NameError / 字段缺失这类只在启动时炸的问题."""
+    hass = _FakeSetupHass()
+    entry = _FakeEntry()
+    ok = await core.async_setup_entry(hass, entry)
+    check("13-1 烟机条目能完成启动", ok is True, ok)
+    info = hass.data.get(const.DOMAIN, {}).get(entry.entry_id) or {}
+    check("13-2 烟机没有档案，走云端电源", info.get("profile") is None, info.get("profile"))
+    check(
+        "13-3 非热水器平台含 number / button / switch",
+        bool(hass.config_entries.platform_calls)
+        and {"switch", "number", "button", "select", "sensor"}
+        <= set(hass.config_entries.platform_calls[-1]),
+        hass.config_entries.platform_calls,
+    )
+    check(
+        "13-4 档案缓存不混进条目表",
+        isinstance(hass.data.get("vanward_profiles"), list)
+        and "profiles" not in hass.data.get(const.DOMAIN, {}),
+        list(hass.data),
+    )
+
+    # 壁挂炉条目：走档案分支
+    boiler_entry = types.SimpleNamespace(
+        entry_id="boiler-entry",
+        title="壁挂炉",
+        version=4,
+        async_on_unload=lambda callback: None,
+        data={
+            const.CONF_DEVICE_ID: "boiler123456",
+            const.CONF_ALIAS: "采暖炉",
+            const.CONF_DEVICE_TYPE: "燃气壁挂炉",
+            const.CONF_MODEL: "L1PB26",
+            const.CONF_SERIES: "252",
+            const.CONF_IS_WATER_HEATER: False,
+            const.CONF_CONTROL_MODE: const.CONTROL_MODE_CLOUD,
+        },
+    )
+    ok2 = await core.async_setup_entry(hass, boiler_entry)
+    info2 = hass.data.get(const.DOMAIN, {}).get(boiler_entry.entry_id) or {}
+    check(
+        "13-5 壁挂炉条目命中档案并完成启动",
+        ok2 is True and getattr(info2.get("profile"), "id", None) == "boiler_252",
+        info2.get("profile"),
+    )
+    check(
+        "13-6 档案条目仍然保留云端状态 / 电源等平台",
+        "switch" in (hass.config_entries.platform_calls[-1])
+        and "number" in (hass.config_entries.platform_calls[-1]),
+        hass.config_entries.platform_calls[-1],
     )
 
 
@@ -1326,6 +2215,10 @@ async def main():
     await service_tests()
     await switch_tests()
     await scoping_tests()
+    await profile_tests()
+    await shared_account_tests()
+    await shared_setup_tests()
+    await setup_smoke_tests()
 
 
 asyncio.run(main())

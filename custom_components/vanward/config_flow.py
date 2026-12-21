@@ -6,14 +6,16 @@
 2. ``device``    ：列出账号下**全部**设备（别名 / 类型 / 型号 / 在线状态），
                    由用户手动选择，并在最底部选择控制通道（云端 / 本地）；
 3. ``local_ip``  ：仅「热水器 + 本地控制」时出现。自动监听 7799 广播并探测设备，
-                   把 IP / fId 预填好，用户确认或改一下即可；
+                   把探测结果列成下拉框；选中本台后自动使用它的 IP / fId，
+                   也可以手动填写；
 4. ``mqtt``      ：MQTT 服务器设置（原来的界面），留空跳过；仅热水器需要。
 
 非热水器设备（油烟机、灶具、净水器等）只走云端：不做本地控制，
 添加后由实体把云端状态数组原样展示出来。
 
-另外提供选项流程（集成条目上的「配置」按钮）：随时在云端 / 本地之间切换，
-切本地时重新探测并确认热水器 IP，保存后自动重载条目。
+另外提供选项流程（集成条目上的「配置」按钮）：随时在云端 / 本地之间切换。
+已有 IP / fId 时切本地直接复用并重载；只有首次配置、IP 为空，或用户勾选
+「重新探测」时才进探测页，且仍以本条目原来的 IP 为基准。
 """
 from __future__ import annotations
 
@@ -50,9 +52,11 @@ from .const import (
     CONF_IS_WATER_HEATER,
     CONF_MODEL,
     CONF_MOBILE,
+    CONF_MQTT_TLS,
     CONF_POWER_INDEX,
     CONF_POWER_OFF_VALUE,
     CONF_POWER_ON_VALUE,
+    CONF_REPROBE,
     CONF_SERIES,
     CONF_SW_VERSION,
     CONF_TOKEN,
@@ -64,8 +68,12 @@ from .const import (
     DEFAULT_POWER_OFF_VALUE,
     DEFAULT_POWER_ON_VALUE,
     DOMAIN,
+    mask_mobile,
 )
 from homeassistant.helpers.selector import (
+    SelectOptionDict,
+    SelectSelector,
+    SelectSelectorConfig,
     TextSelector,
     TextSelectorConfig,
     TextSelectorType,
@@ -77,6 +85,7 @@ from .vanward_ws import (
     VanwardError,
     VanwardNoDeviceError,
     async_fetch_devices,
+    async_find_account_session,
     async_login,
 )
 
@@ -88,7 +97,7 @@ _IPV4_RE = re.compile(r"^\d{1,3}(\.\d{1,3}){3}$")
 # 设备品类识别：先看服务端给的类型，再退回别名 / 型号关键词
 _KIND_RULES: tuple[tuple[tuple[str, ...], str], ...] = (
     (("热水器",), "热水器"),
-    (("油烟机", "烟机"), "抽油烟机"),
+    (("油烟机", "烟机", "CXW"), "抽油烟机"),
     (("集成灶",), "集成灶"),
     (("灶",), "燃气灶"),
     (("净水",), "净水器"),
@@ -142,11 +151,26 @@ def _user_schema(mobile: str = "") -> vol.Schema:
     )
 
 
-def _device_schema(devices: list[dict[str, Any]], mode: str = "") -> vol.Schema:
+def _account_schema(accounts: dict[str, dict[str, Any]]) -> vol.Schema:
+    """已有多个万和账号时，让用户选一个复用登录信息."""
+    options = {
+        mobile: f"{mobile}（已添加 {len(info['entries'])} 台设备）"
+        for mobile, info in accounts.items()
+    }
+    options["__new_account__"] = "➕ 使用其它万和账号登录"
+    return vol.Schema({vol.Required("account"): vol.In(options)})
+
+
+def _device_schema(
+    devices: list[dict[str, Any]], mode: str = "", allow_new_account: bool = False
+) -> vol.Schema:
     """第 2 屏：设备下拉 + 底部控制通道选择（不给默认设备，必须手动选）."""
     options = {
         device[CONF_DEVICE_ID]: _device_label(device) for device in devices
     }
+    if allow_new_account:
+        # 已有账号默认复用登录；想添加另一个万和账号时从这里回登录屏
+        options["__login_other_account__"] = "➕ 使用其它万和账号登录"
     return vol.Schema(
         {
             vol.Required(CONF_DEVICE_ID): vol.In(options),
@@ -160,15 +184,98 @@ def _device_schema(devices: list[dict[str, Any]], mode: str = "") -> vol.Schema:
     )
 
 
-def _local_schema(ip: str = "", fid: str = "") -> vol.Schema:
-    """第 3 屏：热水器 IP（自动探测预填）+ fId（留空自动识别）."""
-    return vol.Schema(
-        {
-            vol.Required(CONF_DEVICE_IP, default=ip): str,
-            vol.Optional(CONF_FID, default=fid): str,
-            vol.Optional("force", default=True): bool,
-        }
-    )
+_PICKED_DEVICE = "picked_device"
+_PICK_MANUAL = "__manual__"
+
+
+def _pick_value(item: dict[str, Any]) -> str:
+    """把探测到的一台设备编码成下拉框的值（IP + fId）."""
+    ip = str(item.get("ip") or "").strip()
+    fid = str(item.get("fid") or "").strip()
+    return f"{ip}|{fid}"
+
+
+def _parse_pick(value: str) -> tuple[str, str]:
+    """解析下拉框的值，返回 (IP, fId)；手填或空值返回空串."""
+    text = str(value or "")
+    if not text or text == _PICK_MANUAL:
+        return "", ""
+    ip, _, fid = text.partition("|")
+    return ip.strip(), fid.strip()
+
+
+def _pick_options(scan: list[dict[str, Any]]) -> list[SelectOptionDict]:
+    """探测结果下拉选项：先给「手动填写」，再逐台列出 IP / fId."""
+    options = [
+        SelectOptionDict(value=_PICK_MANUAL, label="手动填写 IP（不选探测结果）")
+    ]
+    for item in scan:
+        ip = str(item.get("ip") or "").strip()
+        if not ip:
+            continue
+        fid = str(item.get("fid") or "").strip()
+        label = ip if not fid else f"{ip}（fId …{fid[-6:]}）"
+        options.append(SelectOptionDict(value=_pick_value(item), label=label))
+    return options
+
+
+def _pick_default(scan: list[dict[str, Any]], ip: str) -> str:
+    """下拉框默认值：优先选与当前 IP 相符的那台，绝不默认第一台."""
+    ip = str(ip or "").strip()
+    if ip:
+        for item in scan:
+            if str(item.get("ip") or "").strip() == ip:
+                return _pick_value(item)
+        # 条目原来的 IP 这次没探到：仍保留原 IP 输入框，下拉框不替用户换设备
+        return _PICK_MANUAL
+    if len(scan) == 1:
+        return _pick_value(scan[0])
+    return _PICK_MANUAL
+
+
+def _resolve_local_input(
+    user_input: dict[str, Any], default_ip: str = "", default_fid: str = ""
+) -> tuple[str, str, str]:
+    """从表单取出 IP / fId；明确选了探测结果时以该设备为准.
+
+    如果用户把 IP 输入框改成了探测结果之外的值，则按手动填写处理，
+    避免「下拉框默认选中某台」导致手改的 IP 被覆盖。
+    """
+    picked = str(user_input.get(_PICKED_DEVICE) or "").strip()
+    typed_ip = str(user_input.get(CONF_DEVICE_IP) or "").strip()
+    typed_fid = str(user_input.get(CONF_FID) or "").strip()
+    if picked and picked != _PICK_MANUAL:
+        pick_ip, pick_fid = _parse_pick(picked)
+        changed_ip = bool(typed_ip and default_ip and typed_ip != default_ip)
+        changed_fid = bool(typed_fid and default_fid and typed_fid != default_fid)
+        if (changed_ip and typed_ip != pick_ip) or (
+            changed_fid and typed_fid != pick_fid
+        ):
+            return typed_ip, typed_fid, _PICK_MANUAL
+        return pick_ip, pick_fid, picked
+    return typed_ip, typed_fid, _PICK_MANUAL
+
+
+def _local_schema(
+    ip: str = "",
+    fid: str = "",
+    scan: list[dict[str, Any]] | None = None,
+    picked: str = _PICK_MANUAL,
+) -> vol.Schema:
+    """本地控制页：探测结果下拉选择 + IP / fId（选中设备时自动填写）."""
+    fields: dict[Any, Any] = {}
+    if scan:
+        options = _pick_options(scan)
+        valid = {option["value"] for option in options}
+        fields[
+            vol.Required(
+                _PICKED_DEVICE, default=picked if picked in valid else _PICK_MANUAL
+            )
+        ] = SelectSelector(SelectSelectorConfig(options=options))
+    fields[vol.Required(CONF_DEVICE_IP, default=ip)] = str
+    fields[vol.Optional(CONF_FID, default=fid)] = str
+    fields[vol.Optional("force", default=True)] = bool
+    return vol.Schema(fields)
 
 
 def _mqtt_schema(last: dict[str, Any] | None = None) -> vol.Schema:
@@ -187,6 +294,9 @@ def _mqtt_schema(last: dict[str, Any] | None = None) -> vol.Schema:
             vol.Optional(
                 CONF_NAME, default=str(last.get(CONF_NAME, "万和热水器"))
             ): str,
+            vol.Optional(
+                CONF_MQTT_TLS, default=bool(last.get(CONF_MQTT_TLS, False))
+            ): bool,
         }
     )
 
@@ -217,7 +327,13 @@ async def _async_check_local(
         probe = {"online": False}
 
     if probe.get("online"):
-        fid = fid or str(probe.get("fid") or "")
+        # 以刚刚探测到的设备为准：条目里旧的 fId 可能来自换过机 / 换过 IP 的另一台，
+        # 继续沿用会让本地客户端按错 fId 过滤、永远收不到状态。
+        probe_fid = str(probe.get("fid") or "")
+        if probe_fid:
+            fid = probe_fid
+        elif not fid:
+            fid = ""
         rtt = probe.get("rtt")
         rtt_text = f"，应答 {rtt} ms" if rtt is not None else ""
         tail = f"，fId …{fid[-8:]}" if fid else "，fId 待广播识别"
@@ -234,6 +350,8 @@ async def _async_validate_mqtt(hass: HomeAssistant, data: dict[str, Any]) -> Non
     result = {"connected": False, "error": ""}
 
     def test_connection() -> None:
+        client = None
+        loop_started = False
         try:
             client_id = f"ha_vanward_test_{int(time.time() * 1000)}"
             try:
@@ -264,9 +382,13 @@ async def _async_validate_mqtt(hass: HomeAssistant, data: dict[str, Any]) -> Non
             password = str(data.get(CONF_PASSWORD, "") or "")
             if username:
                 client.username_pw_set(username, password if password else None)
+            if data.get(CONF_MQTT_TLS):
+                # 远程 broker 建议开启；默认用系统 CA，端口通常为 8883
+                client.tls_set()
 
             client.connect_async(data[CONF_HOST], data[CONF_PORT], keepalive=5)
             client.loop_start()
+            loop_started = True
 
             start = time.time()
             while time.time() - start < 5:
@@ -274,11 +396,6 @@ async def _async_validate_mqtt(hass: HomeAssistant, data: dict[str, Any]) -> Non
                     break
                 time.sleep(0.1)
 
-            client.loop_stop()
-            try:
-                client.disconnect()
-            except Exception:  # noqa: BLE001 - 断开失败不影响判断
-                pass
             if not result["connected"] and not result["error"]:
                 result["error"] = "连接超时（5 秒内没有完成 MQTT 握手）"
         except socket.gaierror:
@@ -291,6 +408,18 @@ async def _async_validate_mqtt(hass: HomeAssistant, data: dict[str, Any]) -> Non
             result["error"] = f"网络错误: {err}"
         except Exception as err:  # noqa: BLE001 - 统一报给前端
             result["error"] = f"连接错误: {err}"
+        finally:
+            # 无论在哪一步失败，都先断开再停网络线程，避免线程泄漏
+            if client is not None:
+                try:
+                    client.disconnect()
+                except Exception:  # noqa: BLE001 - 断开失败不影响判断
+                    pass
+                if loop_started:
+                    try:
+                        client.loop_stop()
+                    except Exception:  # noqa: BLE001
+                        pass
 
     await hass.async_add_executor_job(test_connection)
 
@@ -311,18 +440,35 @@ class ConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
         self._device: dict[str, Any] = {}
         self._control_mode = CONTROL_MODE_CLOUD
         self._login_error = ""
+        self._force_login = False
         self._mqtt_error = ""
         self._scan: list[dict[str, Any]] | None = None
         self._probe_note = ""
+        self._ambiguous_scan = False
 
     # -------------------------------------------------------------- 第 1 屏：登录
     async def async_step_user(
         self, user_input: dict[str, Any] | None = None
     ) -> FlowResult:
-        """手机号 + 密码登录，成功后列出全部设备."""
+        """手机号 + 密码登录，成功后列出全部设备.
+
+        已经有云端条目时不再要求输入账号密码：直接复用第一条条目的登录信息
+        （以及正在运行的账号会话缓存），只列出还没添加的设备。
+        """
         errors: dict[str, str] = {}
         self._login_error = ""
 
+        if user_input is None and not self._force_login:
+            accounts = self._existing_accounts()
+            if accounts:
+                if len(accounts) == 1:
+                    return await self._async_reuse_account(
+                        next(iter(accounts.values()))
+                    )
+                return self.async_show_form(
+                    step_id="account",
+                    data_schema=_account_schema(accounts),
+                )
         if user_input is not None:
             mobile = str(user_input.get(CONF_MOBILE, "")).strip()
             password = str(user_input.get(CONF_PASSWORD, ""))
@@ -361,7 +507,7 @@ class ConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                     self._devices = list(devices)
                     _LOGGER.info(
                         "万和账号 %s 登录成功：云端共 %s 台设备（热水器 %s 台）",
-                        mobile,
+                        mask_mobile(mobile),
                         len(devices),
                         sum(1 for device in devices if is_water_heater(device)),
                     )
@@ -377,6 +523,187 @@ class ConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
             description_placeholders={"error_msg": self._login_error},
         )
 
+    # -------------------------------------------------------------- 复用已有账号
+    async def async_step_account(
+        self, user_input: dict[str, Any] | None = None
+    ) -> FlowResult:
+        """已有多个万和账号时，选一个直接复用，不再输密码."""
+        accounts = self._existing_accounts()
+        if user_input is not None:
+            selected = str(user_input.get("account") or "")
+            if selected == "__new_account__":
+                self._force_login = True
+                return await self.async_step_user()
+            info = accounts.get(selected)
+            if info is not None:
+                return await self._async_reuse_account(info)
+        return self.async_show_form(
+            step_id="account",
+            data_schema=_account_schema(accounts),
+        )
+
+    def _existing_accounts(self) -> dict[str, dict[str, Any]]:
+        """收集已有云端条目的账号信息（手机号 -> 条目数据）."""
+        accounts: dict[str, dict[str, Any]] = {}
+        entries = getattr(self.hass, "config_entries", None)
+        if entries is None or not hasattr(entries, "async_entries"):
+            return accounts
+        for entry in entries.async_entries(DOMAIN):
+            data = entry.data
+            mobile = str(data.get(CONF_MOBILE) or "").strip()
+            if not mobile or not data.get(CONF_DEVICE_ID):
+                continue
+            info = accounts.setdefault(
+                mobile, {"entry_data": dict(data), "entries": []}
+            )
+            # 同一账号多条条目时，后来的条目可能补过密码 / token / uuid；
+            # 用非空值覆盖，避免拿到第一条缺凭据的旧数据导致复用登录失败。
+            for key in (CONF_ACCOUNT_PASSWORD, CONF_UUID, CONF_TOKEN, CONF_WS_DOMAIN):
+                if data.get(key):
+                    info["entry_data"][key] = data[key]
+            info["entries"].append(entry)
+        return accounts
+
+    def _configured_device_ids(self) -> set[str]:
+        """已经添加过的设备号，设备列表里要排除掉，避免重复条目."""
+        entries = getattr(self.hass, "config_entries", None)
+        if entries is None or not hasattr(entries, "async_entries"):
+            return set()
+        return {
+            str(entry.data.get(CONF_DEVICE_ID) or "")
+            for entry in entries.async_entries(DOMAIN)
+        } - {""}
+
+    async def _async_reuse_account(self, info: dict[str, Any]) -> FlowResult:
+        """用已有条目的登录信息拉设备列表，跳过账号密码屏."""
+        entry_data = info["entry_data"]
+        mobile = str(entry_data.get(CONF_MOBILE) or "")
+        password = str(entry_data.get(CONF_ACCOUNT_PASSWORD) or "")
+        device_id = str(entry_data.get(CONF_DEVICE_ID) or "")
+        devices: list[dict[str, Any]] = []
+        error_key = "cannot_connect"
+        error_text = ""
+
+        # 优先用正在运行的账号会话缓存：完全不重新登录，不会把现有连接踢掉
+        session = async_find_account_session(
+            self.hass, mobile, str(entry_data.get(CONF_UUID) or "")
+        )
+        if session is not None:
+            devices = session.devices
+            if not devices:
+                devices = await session.async_wait_devices(15)
+            if devices:
+                _LOGGER.info(
+                    "复用账号 %s 的在线会话，直接读取 %s 台设备（不重新登录）",
+                    mask_mobile(mobile),
+                    len(devices),
+                )
+                # 会话里的 token / 域名可能已经刷新；新条目要拿最新凭据，
+                # 否则后加入的条目在第一条被删除后无法自动续期。
+                if not password:
+                    password = getattr(session, "password", "") or ""
+                entry_data = {
+                    **entry_data,
+                    CONF_ACCOUNT_PASSWORD: password or entry_data.get(CONF_ACCOUNT_PASSWORD, ""),
+                    CONF_UUID: getattr(session, "uuid", "") or entry_data.get(CONF_UUID, ""),
+                    CONF_TOKEN: getattr(session, "token", "") or entry_data.get(CONF_TOKEN, ""),
+                    CONF_WS_DOMAIN: getattr(session, "domain", "")
+                    or entry_data.get(CONF_WS_DOMAIN, ""),
+                }
+            else:
+                # 会话已经在跑，绝不能再登录一次：那会把现有连接踢掉。
+                # 回到账号选择屏，仍然保留「使用其它万和账号登录」出口。
+                _LOGGER.info(
+                    "账号 %s 的会话还没拿到设备列表，回到账号选择",
+                    mask_mobile(mobile),
+                )
+                return self.async_show_form(
+                    step_id="account",
+                    data_schema=_account_schema(self._existing_accounts()),
+                )
+
+        if not devices and entry_data.get(CONF_UUID) and entry_data.get(CONF_TOKEN):
+            # 会话还没起来（例如刚重启）：先用条目里的 token 拉一次，不新建登录
+            try:
+                devices = await async_fetch_devices(
+                    self.hass,
+                    str(entry_data.get(CONF_UUID) or ""),
+                    str(entry_data.get(CONF_TOKEN) or ""),
+                    str(entry_data.get(CONF_WS_DOMAIN) or ""),
+                )
+            except VanwardError as err:
+                _LOGGER.debug("用已有 token 拉设备失败：%s", err)
+            else:
+                _LOGGER.info("复用账号 %s 的 token 读取设备列表", mask_mobile(mobile))
+
+        if not devices and password:
+            # 最后兜底：账号密码登录（会让现有连接重连一次，但只发生在这里）
+            try:
+                account = await async_login(self.hass, mobile, password)
+                devices = await async_fetch_devices(
+                    self.hass,
+                    account[CONF_UUID],
+                    account[CONF_TOKEN],
+                    account.get(CONF_WS_DOMAIN, ""),
+                )
+                entry_data = {**entry_data, **account}
+            except VanwardAuthError as err:
+                error_key, error_text = "invalid_auth", str(err)
+            except VanwardNoDeviceError as err:
+                error_key, error_text = "no_device", str(err)
+            except VanwardConnectionError as err:
+                error_key, error_text = "cannot_connect", str(err)
+            except VanwardError as err:
+                error_key, error_text = "cannot_connect", str(err)
+            except Exception as err:  # noqa: BLE001 - 不把异常抛给前端
+                _LOGGER.exception("复用万和账号失败")
+                error_key, error_text = "unknown", str(err)
+
+        if not devices and not password:
+            error_key = "invalid_password"
+            error_text = "这个条目没有保存账号密码，请手动登录一次"
+
+        if not devices:
+            self._login_error = error_text
+            return self.async_show_form(
+                step_id="user",
+                data_schema=_user_schema(mobile),
+                errors={"base": error_key},
+                description_placeholders={"error_msg": error_text},
+            )
+
+        configured = self._configured_device_ids()
+        new_devices = [
+            device
+            for device in devices
+            if str(device.get(CONF_DEVICE_ID) or "") not in configured
+        ]
+        if not new_devices:
+            # 这个账号下没有新设备：不要直接中止，否则只有一个账号时
+            # 用户永远到不了「使用其它万和账号登录」。
+            _LOGGER.info("账号 %s 没有未添加的设备，回到账号选择", mask_mobile(mobile))
+            return self.async_show_form(
+                step_id="account",
+                data_schema=_account_schema(self._existing_accounts()),
+            )
+
+        self._account = {
+            CONF_MOBILE: mobile,
+            CONF_ACCOUNT_PASSWORD: password,
+            CONF_UUID: str(entry_data.get(CONF_UUID) or ""),
+            CONF_TOKEN: str(entry_data.get(CONF_TOKEN) or ""),
+            CONF_WS_DOMAIN: str(entry_data.get(CONF_WS_DOMAIN) or ""),
+        }
+        self._devices = new_devices
+        self._scan = None
+        _LOGGER.info(
+            "复用账号 %s（已有设备 %s）：待添加 %s 台",
+            mask_mobile(mobile),
+            device_id[-6:],
+            len(new_devices),
+        )
+        return await self.async_step_device()
+
     # -------------------------------------------------------------- 第 2 屏：选设备 + 控制通道
     async def async_step_device(
         self, user_input: dict[str, Any] | None = None
@@ -389,6 +716,11 @@ class ConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
 
         if user_input is not None:
             device_id = str(user_input.get(CONF_DEVICE_ID, ""))
+            if device_id == "__login_other_account__":
+                # 用户想加另一个万和账号：回登录屏，这次不自动复用
+                self._force_login = True
+                self._devices = []
+                return await self.async_step_user()
             mode = str(user_input.get(CONF_CONTROL_MODE) or CONTROL_MODE_CLOUD)
             device = next(
                 (item for item in self._devices if item[CONF_DEVICE_ID] == device_id),
@@ -424,6 +756,7 @@ class ConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
             data_schema=_device_schema(
                 self._devices,
                 str((user_input or {}).get(CONF_CONTROL_MODE) or ""),
+                allow_new_account=bool(self._existing_accounts()),
             ),
             errors=errors,
             description_placeholders={
@@ -447,34 +780,52 @@ class ConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
             self._scan = await self._async_scan(guess_ip)
             self._probe_note = self._build_probe_note(guess_ip, self._scan)
 
+        # 没有已保存 IP、局域网又有多台热水器时，不能默认拿第一台：
+        # 那样第二台条目可能被填成第一台的 IP，两台配置就串了。
+        ambiguous = bool(self._scan and len(self._scan) > 1 and not guess_ip)
+        self._ambiguous_scan = ambiguous
         guess_fid = ""
-        for item in self._scan or []:
-            if not guess_ip:
-                guess_ip = str(item.get("ip") or "")
-            if item.get("fid") and (not guess_ip or item.get("ip") == guess_ip):
-                guess_fid = str(item["fid"])
+        if not ambiguous:
+            for item in self._scan or []:
+                if not guess_ip:
+                    guess_ip = str(item.get("ip") or "")
+                if item.get("fid") and (not guess_ip or item.get("ip") == guess_ip):
+                    guess_fid = str(item["fid"])
 
+        picked = _pick_default(self._scan or [], guess_ip)
+        display_ip, display_fid = guess_ip, guess_fid
         if user_input is not None:
-            ip = str(user_input.get(CONF_DEVICE_IP, "")).strip()
-            fid = str(user_input.get(CONF_FID, "")).strip()
-            force = bool(user_input.get("force"))
-            fid, error, note = await _async_check_local(self.hass, ip, fid, force)
-            self._probe_note = note
-            if error == "invalid_ip":
-                errors[CONF_DEVICE_IP] = error
-            elif error:
-                errors["base"] = error
+            ip, fid, picked = _resolve_local_input(
+                user_input, display_ip, display_fid
+            )
+            # 选中探测结果时，页面上的 IP / fId 自动用该台设备的值
+            display_ip, display_fid = ip, fid
+            if not ip:
+                errors[CONF_DEVICE_IP] = "select_or_ip"
+                self._probe_note = "⚠️ 请先从下拉框选择这台热水器，或手动填写它的 IP。"
             else:
-                self._device[CONF_DEVICE_IP] = ip
-                self._device[CONF_FID] = fid
-                _LOGGER.info("本地控制确认：%s（fId %s）", ip, fid or "待识别")
-                return await self.async_step_mqtt()
+                force = bool(user_input.get("force", True))
+                fid, error, note = await _async_check_local(self.hass, ip, fid, force)
+                self._probe_note = note
+                if error == "invalid_ip":
+                    errors[CONF_DEVICE_IP] = error
+                elif error:
+                    errors["base"] = error
+                else:
+                    self._device[CONF_DEVICE_IP] = ip
+                    self._device[CONF_FID] = fid
+                    _LOGGER.info("本地控制确认：%s（fId %s）", ip, fid or "待识别")
+                    return await self.async_step_mqtt()
 
+        # 用户已经明确选了某台时，就不再显示「无法判断哪台」的警告
+        self._ambiguous_scan = ambiguous and picked == _PICK_MANUAL
         return self.async_show_form(
             step_id="local_ip",
             data_schema=_local_schema(
-                str((user_input or {}).get(CONF_DEVICE_IP, "") or guess_ip),
-                str((user_input or {}).get(CONF_FID, "") or guess_fid),
+                display_ip,
+                display_fid,
+                self._scan,
+                picked,
             ),
             errors=errors,
             description_placeholders={
@@ -501,7 +852,14 @@ class ConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
 
     def _describe_scan(self) -> str:
         """把探测结果写成中文，显示在表单里."""
-        return _describe_found(self._scan, self._probe_note)
+        text = _describe_found(self._scan, self._probe_note)
+        if self._ambiguous_scan:
+            text += (
+                "\n\n⚠️ 检测到多台热水器，无法判断哪台属于当前条目。"
+                "请在上方下拉框选择这台热水器（选中后会自动使用它的 IP / fId），"
+                "也可以手动填写 IP。不要选另一台，否则两台条目会指向同一台设备。"
+            )
+        return text
 
     # -------------------------------------------------------------- 第 4 屏：MQTT
     async def async_step_mqtt(
@@ -515,13 +873,18 @@ class ConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
             host = str(user_input.get(CONF_HOST, "") or "").strip()
             mqtt_data: dict[str, Any] = {}
             if host:
+                normalized = dict(user_input)
+                normalized[CONF_HOST] = host
+                normalized[CONF_USERNAME] = str(
+                    user_input.get(CONF_USERNAME, "") or ""
+                ).strip()
                 try:
-                    await _async_validate_mqtt(self.hass, user_input)
+                    await _async_validate_mqtt(self.hass, normalized)
                 except MqttConnectError as err:
                     errors["base"] = "mqtt_cannot_connect"
                     self._mqtt_error = str(err)
                 else:
-                    mqtt_data = dict(user_input)
+                    mqtt_data = normalized
             if not errors:
                 return self._async_create_entry(mqtt_data)
 
@@ -566,6 +929,7 @@ class ConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
             str(device.get(CONF_ALIAS) or "").strip()
             or str(mqtt_data.get(CONF_NAME) or "").strip()
             or str(device.get(CONF_MODEL) or "").strip()
+            or str(device_kind(device) or "").strip()
             or "万和热水器"
         )
         _LOGGER.info(
@@ -589,10 +953,11 @@ class VanwardOptionsFlow(config_entries.OptionsFlow):
 
     def __init__(self, entry=None) -> None:
         """兼容新旧 HA：新版本由框架注入 config_entry."""
+        super().__init__()
         self._entry_fallback = entry
         self._scan: list[dict[str, Any]] | None = None
         self._probe_note = ""
-        self._mode = CONTROL_MODE_CLOUD
+        self._ambiguous_scan = False
 
     @property
     def entry(self):
@@ -612,6 +977,7 @@ class VanwardOptionsFlow(config_entries.OptionsFlow):
         power_extra: dict[str, int] = {}
         if user_input is not None:
             mode = str(user_input.get(CONF_CONTROL_MODE) or CONTROL_MODE_CLOUD)
+            reprobe = bool(user_input.get(CONF_REPROBE, False))
             if mode not in (CONTROL_MODE_CLOUD, CONTROL_MODE_LOCAL):
                 mode = CONTROL_MODE_CLOUD
             if mode == CONTROL_MODE_LOCAL and not is_wh:
@@ -629,8 +995,18 @@ class VanwardOptionsFlow(config_entries.OptionsFlow):
                     ),
                 }
             if not errors:
-                self._mode = mode
                 if mode == CONTROL_MODE_LOCAL:
+                    # 条目里已经保存过 IP / fId 时直接复用，不再重新探测。
+                    # 本地 -> 云端会保留这两个字段，所以云端 -> 本地切回来
+                    # 不应该再让用户确认一遍；只有从没配置过 IP，或用户明确
+                    # 勾选「重新探测」时才进探测页。
+                    saved_ip = str(data.get(CONF_DEVICE_IP) or "").strip()
+                    if saved_ip and not reprobe:
+                        return self._async_save(
+                            mode,
+                            saved_ip,
+                            str(data.get(CONF_FID) or ""),
+                        )
                     return await self.async_step_local_ip()
                 return self._async_save(
                     mode,
@@ -649,6 +1025,8 @@ class VanwardOptionsFlow(config_entries.OptionsFlow):
         fields = {
             vol.Required(CONF_CONTROL_MODE, default=current): vol.In(options),
         }
+        if is_wh:
+            fields[vol.Optional(CONF_REPROBE, default=False)] = bool
         if not is_wh:
             fields[
                 vol.Optional(
@@ -697,36 +1075,62 @@ class VanwardOptionsFlow(config_entries.OptionsFlow):
             self._scan = await self._async_scan(guess_ip)
             self._probe_note = _probe_note_for(guess_ip, self._scan)
 
+        # 条目没有 IP、又探测到多台时，不能默认第一台，否则会把另一台配进来。
+        ambiguous = bool(self._scan and len(self._scan) > 1 and not guess_ip)
+        self._ambiguous_scan = ambiguous
         guess_fid = str(data.get(CONF_FID) or "")
-        for item in self._scan or []:
-            if not guess_ip:
-                guess_ip = str(item.get("ip") or "")
-            if item.get("fid") and (not guess_ip or item.get("ip") == guess_ip):
-                guess_fid = str(item["fid"])
+        if not ambiguous:
+            for item in self._scan or []:
+                if not guess_ip:
+                    guess_ip = str(item.get("ip") or "")
+                if item.get("fid") and (not guess_ip or item.get("ip") == guess_ip):
+                    guess_fid = str(item["fid"])
 
+        picked = _pick_default(self._scan or [], guess_ip)
+        display_ip, display_fid = guess_ip, guess_fid
         if user_input is not None:
-            ip = str(user_input.get(CONF_DEVICE_IP, "")).strip()
-            fid = str(user_input.get(CONF_FID, "")).strip()
-            force = bool(user_input.get("force"))
-            fid, error, note = await _async_check_local(self.hass, ip, fid, force)
-            self._probe_note = note
-            if error == "invalid_ip":
-                errors[CONF_DEVICE_IP] = error
-            elif error:
-                errors["base"] = error
+            ip, fid, picked = _resolve_local_input(
+                user_input, display_ip, display_fid
+            )
+            display_ip, display_fid = ip, fid
+            if not ip:
+                errors[CONF_DEVICE_IP] = "select_or_ip"
+                self._probe_note = "⚠️ 请先从下拉框选择这台热水器，或手动填写它的 IP。"
             else:
-                return self._async_save(CONTROL_MODE_LOCAL, ip, fid)
+                force = bool(user_input.get("force", True))
+                fid, error, note = await _async_check_local(self.hass, ip, fid, force)
+                self._probe_note = note
+                if error == "invalid_ip":
+                    errors[CONF_DEVICE_IP] = error
+                elif error:
+                    errors["base"] = error
+                else:
+                    return self._async_save(CONTROL_MODE_LOCAL, ip, fid)
 
+        found_text = _describe_found(self._scan, self._probe_note)
+        if ambiguous and picked == _PICK_MANUAL:
+            found_text += (
+                "\n\n⚠️ 检测到多台热水器，无法判断哪台属于当前条目。"
+                "请在上方下拉框选择这台热水器（选中后会自动使用它的 IP / fId），"
+                "也可以手动填写 IP。不要选另一台，否则两台条目会指向同一台设备。"
+            )
+        elif guess_ip and self._scan and len(self._scan) > 1 and display_ip == guess_ip:
+            found_text += (
+                f"\n\n已按本条目原来的 IP {guess_ip} 预填，"
+                "下拉框也默认选中它，不会自动跳到另一台。"
+            )
         return self.async_show_form(
             step_id="local_ip",
             data_schema=_local_schema(
-                str((user_input or {}).get(CONF_DEVICE_IP, "") or guess_ip),
-                str((user_input or {}).get(CONF_FID, "") or guess_fid),
+                display_ip,
+                display_fid,
+                self._scan,
+                picked,
             ),
             errors=errors,
             description_placeholders={
                 "device": _entry_label(data),
-                "found": _describe_found(self._scan, self._probe_note),
+                "found": found_text,
             },
         )
 
@@ -813,7 +1217,11 @@ def _describe_found(found: list[dict[str, Any]] | None, note: str) -> str:
             fid = str(item.get("fid") or "")
             suffix = f"，fId …{fid[-8:]}" if fid else "，fId 未知"
             lines.append(f"• {item.get('ip')}{suffix}")
-        lines.append("已按探测结果预填，可改成别的 IP 再提交。")
+        lines.append(
+            "可在上方下拉框选择本台热水器，选中后会自动使用它的 IP / fId；"
+            "也可以手动填写 IP。"
+        )
     if note:
         lines.extend(["", note])
     return "\n".join(lines)
+

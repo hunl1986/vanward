@@ -36,6 +36,7 @@ from .const import (
     CONF_DEVICE_TYPE,
     CONF_MODEL,
     CONF_MOBILE,
+    CONF_PRODUCT_ID,
     CONF_SERIES,
     CONF_SW_VERSION,
     CONF_TOKEN,
@@ -48,25 +49,78 @@ from .const import (
     OP_LOGIN,
     OP_STATUS_REPORT,
     OP_UPDATE,
+    SEND_CMD_URL,
     WS_DEFAULT_DOMAIN,
     WS_PATH,
     WS_PORT,
+    mask_mobile,
 )
 from .mqtt_client import signal_connection_update, signal_state_update
 
 _LOGGER = logging.getLogger(__name__)
 
 _HTTP_TIMEOUT = aiohttp.ClientTimeout(total=20)
+# 控制请求要尽快失败好回退 websocket，别让实体动作卡 20 秒
+_CTRL_HTTP_TIMEOUT = aiohttp.ClientTimeout(total=8)
 _LOGIN_TIMEOUT = 20
+# 短暂断线不立刻把设备判离线：云端偶发踢连接时，UI 不会「在线/离线」反复跳
+OFFLINE_GRACE_SECONDS = 120
+# 一个万和账号只保持一条 ws：账号级会话表挂在 hass.data 下（不混进条目表）
+ACCOUNT_SESSIONS_KEY = "vanward_account_sessions"
 _HEADER = struct.Struct(">Bi")
 
-# 读状态下标（服务器返回的 Status[36]），来自社区逆向
+
+def _as_bool(value: Any, default: bool = False) -> bool:
+    """把服务端可能返回的 true / "false" / 0 统一成 bool."""
+    if value is None:
+        return default
+    if isinstance(value, str):
+        return value.strip().lower() not in ("", "0", "false", "no", "off", "否")
+    return bool(value)
+
+
+def _code_ok(code: Any) -> bool:
+    """云端 Code 成功值兼容 0 / "0" / 200 / "200"."""
+    return code is None or str(code).strip() in ("0", "200")
+
+
+def _normalize_domain(value: Any) -> str:
+    """从登录响应的 Domain 字段提取纯主机名.
+
+    官方偶发返回 ``{"Domain": "..."}`` 或带协议 / 端口 / 路径的地址，
+    直接 str() 会拼出非法的 ws URL；这里统一清洗，空值回退默认域名。
+    """
+    text = ""
+    if isinstance(value, dict):
+        for key in ("Domain", "domain", "Url", "url", "Host", "host"):
+            item = value.get(key)
+            if item is None or isinstance(item, (dict, list)):
+                continue
+            text = str(item).strip()
+            if text:
+                break
+    elif value is not None and not isinstance(value, (list, tuple)):
+        text = str(value).strip()
+    for prefix in ("wss://", "ws://", "https://", "http://"):
+        if text.lower().startswith(prefix):
+            text = text[len(prefix):]
+            break
+    # 去掉端口与路径，只保留主机名；IPv6 字面量不在官方返回值范围内
+    text = text.split("/", 1)[0].split(":", 1)[0].strip()
+    return text or WS_DEFAULT_DOMAIN
+
+
+# 读状态下标（服务器返回的 Status[36]），来自社区逆向与官方 APK 对照
 _READ_POWER = 1
 _READ_MODE = 2
 _READ_UNKNOWN_4 = 4
 _READ_SET_TEMP = 6
+# 燃气热水器当前出水温度 / 进水温度 / 风机转速
+_READ_OUTLET_TEMP = 7
 _READ_FLAGS = 8
-_READ_REAL_WATER = 11
+_READ_HOT_LABOR = 11
+_READ_INLET_TEMP = 12
+_READ_FAN_RPM = 13
 _READ_TOTAL_WATER = 14
 _READ_TOTAL_GAS = 15
 _READ_REAL_GAS = 17
@@ -74,10 +128,22 @@ _READ_CRUISE = 18
 _READ_CRUISE_TEMP = 19
 _READ_UNKNOWN_20 = 20
 _READ_UNKNOWN_21 = 21
-_READ_UNKNOWN_25 = 25
+# 预约开关（写数组第 9 位镜像此位）
+_READ_APPOINT = 23
+# 水流量；旧代码误把 11 当成实时产水，11 实际是热负荷
+_READ_WATER_FLOW = 25
 _READ_RESERVE = 33
+_READ_UNKNOWN_34 = 34
+# 官方 App 19 项写数组的后 7 位（不同系列可能为 0，保留原值避免误清）
+_READ_UNKNOWN_30 = 30
+_READ_UNKNOWN_31 = 31
+_READ_UNKNOWN_32 = 32
+_READ_UNKNOWN_38 = 38
+_READ_UNKNOWN_39 = 39
+_READ_UNKNOWN_40 = 40
+_READ_UNKNOWN_47 = 47
 
-# 写状态下标（发出去的 Status[12]）
+# 写状态下标（官方 App 发出去的 Status[19]，前 12 位与旧版一致）
 _WRITE_POWER = 0
 _WRITE_TEMP = 2
 _WRITE_CRUISE = 5
@@ -89,16 +155,48 @@ _MIRROR = {
     _WRITE_POWER: _READ_POWER,
     1: _READ_MODE,
     _WRITE_TEMP: _READ_SET_TEMP,
-    3: _READ_UNKNOWN_25,
+    3: _READ_WATER_FLOW,
     4: _READ_UNKNOWN_4,
     _WRITE_CRUISE: _READ_CRUISE,
     _WRITE_CRUISE_TEMP: _READ_CRUISE_TEMP,
     7: _READ_UNKNOWN_20,
     8: _READ_UNKNOWN_21,
+    9: _READ_APPOINT,
+    10: _READ_UNKNOWN_34,
     _WRITE_RESERVE: _READ_RESERVE,
+    12: _READ_UNKNOWN_30,
+    13: _READ_UNKNOWN_31,
+    14: _READ_UNKNOWN_32,
+    15: _READ_UNKNOWN_38,
+    16: _READ_UNKNOWN_39,
+    17: _READ_UNKNOWN_40,
+    18: _READ_UNKNOWN_47,
 }
 
-_CRUISE_NAMES = {0: "关闭", 1: "全天候", 2: "点动"}
+_CRUISE_NAMES = {0: "关闭", 1: "全天候", 2: "点动", 3: "预约", 4: "预约"}
+
+# 云端零冷水字节：写数组 Status[5]，回读 Status[18]，与官方 App 的
+# Q_Model.ZeroCold 一致：bit7 单巡航 / bit6 点动 / bit5 水增压 / bit4 E享，
+# 低 4 位才是 zeroModel 模式码（0 关闭 / 1 全天候 / 2 点动 / 3~4 预约）。
+_CLOUD_FLAG_SINGLE_CRUISE = 0x80
+_CLOUD_FLAG_BOOST = 0x20
+_CLOUD_FLAG_ECO = 0x10
+_CLOUD_MODE_MASK = 0x0F
+
+
+def _set_cloud_cruise_flag(current: int, mask: int, on: bool) -> int:
+    """按 App 的 clickCruise/clickPressure 改零冷水标志位，保留模式低 4 位.
+
+    App 在切换单巡航 / 水增压时会顺带把 E享 bit4 清 0，这里保持一致，避免
+    把 App 不会同时下发的组合写回设备。旧版曾把单巡航误写成低 4 位 7，
+    App 没有这个模式，写回前先归一化掉，避免设备停在非法模式。
+    """
+    base = int(current) & 0xFF
+    if (base & _CLOUD_MODE_MASK) == 7:
+        base &= 0xF0
+    base &= ~_CLOUD_FLAG_ECO
+    value = (base | mask) if on else (base & (0xFF ^ mask))
+    return value & 0xFF
 
 
 # ---------------------------------------------------------------- 异常
@@ -150,6 +248,36 @@ def unpack_frame(raw: bytes) -> tuple[int, dict[str, Any], str]:
     return opcode, data if isinstance(data, dict) else {}, text
 
 
+def frame_bytes(message: Any) -> bytes | None:
+    """把 websocket 消息统一成内部二进制帧；纯文本错误返回 None.
+
+    部分服务端版本会用 TEXT 帧发登录响应或 ``Error 1102``。JSON 文本
+    按内容还原成登录 / 状态帧；纯文本错误交给调用方断开重连。
+    """
+    msg_type = getattr(message, "type", None)
+    if msg_type == aiohttp.WSMsgType.BINARY:
+        data = getattr(message, "data", None)
+        return data if isinstance(data, (bytes, bytearray)) else None
+    if msg_type != aiohttp.WSMsgType.TEXT:
+        return None
+    text = getattr(message, "data", "")
+    if not isinstance(text, str):
+        return None
+    try:
+        payload = json.loads(text)
+    except ValueError:
+        return None
+    if not isinstance(payload, dict):
+        return None
+    if "Status" in payload and "Devices" not in payload:
+        # 状态推送也可能带 Code / Msg 字段，不能一律当登录响应，
+        # 否则会把状态帧送进登录分支、丢掉一次状态。
+        opcode = OP_STATUS_REPORT
+    else:
+        opcode = OP_LOGIN
+    return pack_frame(opcode, payload)
+
+
 # ---------------------------------------------------------------- HTTP 登录
 
 async def async_login(hass: HomeAssistant, mobile: str, password: str) -> dict[str, Any]:
@@ -186,11 +314,16 @@ async def async_login(hass: HomeAssistant, mobile: str, password: str) -> dict[s
         raise VanwardConnectionError(message or f"登录失败（HTTP {status}）")
 
     domains = data.get("Domain") or []
-    domain = domains[0] if isinstance(domains, list) and domains else WS_DEFAULT_DOMAIN
+    if isinstance(domains, (list, tuple)) and domains:
+        domain = _normalize_domain(domains[0])
+    elif domains:
+        domain = _normalize_domain(domains)
+    else:
+        domain = WS_DEFAULT_DOMAIN
     return {
         CONF_UUID: str(user.get("Uuid") or ""),
         CONF_TOKEN: str(user.get("Token") or ""),
-        CONF_WS_DOMAIN: str(domain),
+        CONF_WS_DOMAIN: domain,
         "mobile": str(user.get("Mobile") or mobile),
     }
 
@@ -222,8 +355,10 @@ async def async_auto_login(hass: HomeAssistant, uuid: str, token: str) -> dict[s
         CONF_UUID: str(user.get("Uuid") or uuid),
         CONF_TOKEN: str(user.get("Token") or token),
     }
-    if isinstance(domains, list) and domains:
-        result[CONF_WS_DOMAIN] = str(domains[0])
+    if isinstance(domains, (list, tuple)) and domains:
+        result[CONF_WS_DOMAIN] = _normalize_domain(domains[0])
+    elif domains:
+        result[CONF_WS_DOMAIN] = _normalize_domain(domains)
     return result
 
 
@@ -238,6 +373,7 @@ async def _async_ws_connect(
     都能读取或篡改。证书有问题时直接报错，由用户修好系统证书链。
     """
     session = async_get_clientsession(hass)
+    domain = _normalize_domain(domain) if domain else WS_DEFAULT_DOMAIN
     url = f"wss://{domain}:{WS_PORT}{WS_PATH}"
     try:
         return await session.ws_connect(
@@ -326,6 +462,38 @@ def _extract_device_items(payload: Any, depth: int = 0) -> list[dict[str, Any]]:
     return items
 
 
+def _status_list(value: Any) -> list[int]:
+    """把 Status 统一成整数数组（兼容 list / JSON 串 / 逗号串）."""
+    if isinstance(value, (list, tuple)):
+        items = value
+    elif isinstance(value, str):
+        text = value.strip()
+        if not text:
+            return []
+        try:
+            parsed = json.loads(text)
+        except (ValueError, TypeError):
+            parsed = None
+        if isinstance(parsed, list):
+            items = parsed
+        else:
+            items = [
+                part
+                for part in text.replace(";", ",").replace(" ", ",").split(",")
+                if part.strip()
+            ]
+    else:
+        return []
+    result: list[int] = []
+    for item in items:
+        try:
+            result.append(int(item))
+        except (TypeError, ValueError, OverflowError):
+            # 保留位置，避免 status_N 整体错位
+            result.append(0)
+    return result
+
+
 def normalize_device(device: dict[str, Any]) -> dict[str, Any]:
     """把 ws 登录响应里的设备整理成统一结构（字段名尽量兼容）."""
     product = device.get("Product") if isinstance(device.get("Product"), dict) else {}
@@ -365,16 +533,18 @@ def normalize_device(device: dict[str, Any]) -> dict[str, Any]:
         product,
         ("Ip", "IP", "ip", "LocalIp", "localIp", "LanIp", "WifiIp"),
     )
+    pid = _first_str(product, ("ProductId", "ProductID", "productId", "PId", "Id"))
     return {
         CONF_DEVICE_ID: device_id,
         CONF_ALIAS: alias,
         CONF_MODEL: model,
         CONF_SERIES: series,
+        CONF_PRODUCT_ID: pid,
         CONF_SW_VERSION: _first_str(device, ("Version", "version", "SWVersion")),
         CONF_DEVICE_TYPE: device_type,
         CONF_DEVICE_IP: device_ip,
-        "online": bool(online),
-        "status": status if isinstance(status, list) else [],
+        "online": _as_bool(online, False),
+        "status": _status_list(status),
     }
 
 
@@ -384,10 +554,12 @@ def _dedupe_devices(devices: list[dict[str, Any]]) -> list[dict[str, Any]]:
     seen: set[str] = set()
     for device in devices:
         device_id = device.get(CONF_DEVICE_ID) or ""
-        if device_id:
-            if device_id in seen:
-                continue
-            seen.add(device_id)
+        if not device_id:
+            # 没有设备号的条目无法建立唯一配置，也不能安全下发命令
+            continue
+        if device_id in seen:
+            continue
+        seen.add(device_id)
         result.append(device)
     return result
 
@@ -398,7 +570,7 @@ async def async_fetch_devices(
     """连一次 ws，只做登录，收齐账号下全部设备后断开.
 
     服务端可能把不同品类的设备分批下发（多帧 0x00），所以拿到第一帧后
-    还要再等 2 秒静默期，把后续帧一起合并。
+    还要再等 8 秒静默期，把后续帧一起合并。
     """
     ws = await _async_ws_connect(hass, domain or WS_DEFAULT_DOMAIN)
     devices: list[dict[str, Any]] = []
@@ -406,7 +578,9 @@ async def async_fetch_devices(
     dumped = False
     try:
         await ws.send_bytes(pack_frame(OP_LOGIN, {"Id": uuid, "Token": token}))
-        async with asyncio.timeout(_LOGIN_TIMEOUT):
+        # 首帧最多 20 秒，首帧后再守 8 秒静默；外层必须比这两段更长，
+        # 否则首帧来晚时会把已经收到的设备一起丢掉。
+        async with asyncio.timeout(_LOGIN_TIMEOUT + 10):
             collect_until: float | None = None
             loop = asyncio.get_running_loop()
             while True:
@@ -431,9 +605,15 @@ async def async_fetch_devices(
                     if devices:
                         break
                     raise VanwardConnectionError("登录还没返回，连接就被关闭了")
-                if message.type != aiohttp.WSMsgType.BINARY:
+                raw = frame_bytes(message)
+                if raw is None:
+                    if message.type == aiohttp.WSMsgType.TEXT:
+                        text = str(getattr(message, "data", ""))[:200]
+                        if devices:
+                            break
+                        raise VanwardConnectionError(f"登录被拒绝：{text}")
                     continue
-                opcode, payload, text = unpack_frame(message.data)
+                opcode, payload, text = unpack_frame(raw)
                 if opcode != OP_LOGIN:
                     continue
                 if not payload:
@@ -442,7 +622,7 @@ async def async_fetch_devices(
                     raise VanwardConnectionError(
                         f"登录被拒绝：{text or '服务端返回空内容'}"
                     )
-                if payload.get("Code") not in (0, None):
+                if not _code_ok(payload.get("Code")):
                     raise VanwardConnectionError(
                         f"登录被拒绝：{payload.get('Msg') or payload.get('Code')}"
                     )
@@ -463,7 +643,9 @@ async def async_fetch_devices(
                     # 收到设备后最多再等 8 秒，把后续批次也收进来
                     collect_until = loop.time() + 8
     except asyncio.TimeoutError as err:
-        raise VanwardConnectionError("等待设备列表超时") from err
+        if not raw_items:
+            raise VanwardConnectionError("等待设备列表超时") from err
+        _LOGGER.warning("等待设备列表超时，但已收到 %s 台，先返回已有设备", len(raw_items))
     finally:
         await ws.close()
 
@@ -510,7 +692,7 @@ class VanwardWSClient:
         self._password = str(data.get(CONF_ACCOUNT_PASSWORD) or "")
         self._uuid = str(data.get(CONF_UUID) or "")
         self._token = str(data.get(CONF_TOKEN) or "")
-        self._domain = str(data.get(CONF_WS_DOMAIN) or WS_DEFAULT_DOMAIN)
+        self._domain = _normalize_domain(data.get(CONF_WS_DOMAIN))
         self._device_id = str(data.get(CONF_DEVICE_ID) or "")
         self._model = str(data.get(CONF_MODEL) or "")
         self._series = str(data.get(CONF_SERIES) or "")
@@ -524,6 +706,13 @@ class VanwardWSClient:
         self._stop = False
         self._online = False
         self._last_state: dict[str, Any] | None = None
+        # 登录成功才重置退避；连上 TCP 但被踢时不重置，避免每 10 秒闪一次
+        self._login_ok = False
+        self._last_ok = 0.0
+        self._fail_count = 0
+        self._offline_task: asyncio.Task | None = None
+        # 账号级共享连接：由 VanwardAccountSession 持有，本对象只负责一台设备
+        self._session: VanwardAccountSession | None = None
 
     # -------------------------------------------------------------- 生命周期
 
@@ -543,8 +732,80 @@ class VanwardWSClient:
 
     @property
     def connected(self) -> bool:
-        """ws 是否已连上."""
+        """ws 是否已连上（共用账号会话时看会话）."""
+        session = getattr(self, "_session", None)
+        if session is not None:
+            return session.connected
         return self._ws is not None and not self._ws.closed
+
+    @property
+    def available(self) -> bool:
+        """实体可用性：连接正常，或刚断线仍在宽限期内.
+
+        云端偶尔会主动踢连接（尤其同一账号多条连接同时刷新 token），
+        立刻把实体标不可用会让界面每隔十几秒闪一次；登录成功过的连接
+        在 ``OFFLINE_GRACE_SECONDS`` 内仍视为可用，真正离线再由宽限任务
+        统一置为不可用。
+        """
+        session = getattr(self, "_session", None)
+        if session is not None:
+            return session.available
+        if self.connected and getattr(self, "_login_ok", False):
+            return True
+        if not getattr(self, "_last_ok", 0.0):
+            return False
+        return time.monotonic() - self._last_ok < OFFLINE_GRACE_SECONDS
+
+    def _cancel_offline_task(self) -> None:
+        """连上了就取消待执行的离线判定."""
+        task, self._offline_task = self._offline_task, None
+        if task is not None and not task.done():
+            task.cancel()
+
+    def _mark_login_ok(self) -> None:
+        """登录成功：清退避、清失败计数、撤销待执行的离线判定."""
+        self._login_ok = True
+        self._last_ok = time.monotonic()
+        self._retry_delay = 10
+        self._fail_count = 0
+        self._cancel_offline_task()
+        # 实体可能是在“TCP 已连、尚未登录”时创建的，当时 available=False。
+        # 登录成功后必须再通知一次，否则单巡航/水增压这类初始为 off 的开关
+        # 不会主动写状态，界面会一直灰着显示不可用。
+        self._notify_connection()
+
+    def _mark_alive(self) -> None:
+        """收到设备状态/心跳，记一次存活时间."""
+        self._last_ok = time.monotonic()
+
+    def _schedule_offline(self) -> None:
+        """断线后延迟判定离线，期间重连成功就不判."""
+        if self._stop or not self._login_ok:
+            return
+        if self._offline_task is not None and not self._offline_task.done():
+            return
+        creator = getattr(self.hass, "async_create_task", None)
+        if creator is None:
+            # 极老的 HA 或测试桩：没有任务接口就直接按离线处理
+            self._online = False
+            self._dispatch_state()
+            return
+        self._offline_task = creator(self._async_mark_offline_after_grace())
+
+    async def _async_mark_offline_after_grace(self) -> None:
+        """宽限期到了还没连上，才把设备标离线."""
+        try:
+            await asyncio.sleep(OFFLINE_GRACE_SECONDS)
+        except asyncio.CancelledError:
+            raise
+        if self.connected and self._login_ok:
+            return
+        if time.monotonic() - self._last_ok < OFFLINE_GRACE_SECONDS:
+            return
+        self._online = False
+        self._dispatch_state()
+        self._notify_connection()
+        _LOGGER.info("万和云断线超过 %s 秒，设备标记为离线", OFFLINE_GRACE_SECONDS)
 
     @property
     def online(self) -> bool:
@@ -552,19 +813,28 @@ class VanwardWSClient:
         return self._online
 
     async def async_start(self) -> None:
-        """启动后台连接任务."""
-        if self._task is not None:
+        """加入账号级共享连接（同一账号只登录一次）."""
+        if getattr(self, "_session", None) is not None:
             return
+        # 条目卸载后重新加载时，_stop 可能还停在 True；不清掉会导致断线后
+        # 不再安排「宽限期到点标记离线」，实体一直停在最后一次在线状态。
         self._stop = False
-        creator = getattr(self.hass, "async_create_background_task", None)
-        if creator is not None:
-            self._task = creator(self._async_run(), "vanward websocket")
-        else:  # 老版本 HA
-            self._task = self.hass.async_create_task(self._async_run())
+        self._login_ok = False
+        self._last_ok = 0.0
+        session = async_get_account_session(self.hass, self._account_data())
+        session.register(self)
+        await session.async_start()
 
     async def async_stop(self) -> None:
-        """停止后台任务并断开连接."""
+        """退出共享连接；最后一条条目退出时才真正断开 ws."""
+        session, self._session = getattr(self, "_session", None), None
+        if session is not None:
+            self._cancel_offline_task()
+            session.unregister(self)
+            await session.async_stop_if_empty()
+            return
         self._stop = True
+        self._cancel_offline_task()
         task, self._task = self._task, None
         if task is not None:
             task.cancel()
@@ -573,6 +843,16 @@ class VanwardWSClient:
             except asyncio.CancelledError:
                 pass
         await self._async_close()
+
+    def _account_data(self) -> dict[str, Any]:
+        """账号级会话需要的凭据."""
+        return {
+            CONF_MOBILE: self._mobile,
+            CONF_ACCOUNT_PASSWORD: self._password,
+            CONF_UUID: self._uuid,
+            CONF_TOKEN: self._token,
+            CONF_WS_DOMAIN: self._domain,
+        }
 
     async def _async_close(self) -> None:
         ws, self._ws = self._ws, None
@@ -590,7 +870,11 @@ class VanwardWSClient:
             except asyncio.CancelledError:
                 raise
             except Exception as err:  # noqa: BLE001 - 任何异常都只影响本次连接
-                _LOGGER.warning("万和云连接中断：%s", err)
+                self._fail_count += 1
+                if self._fail_count >= 3:
+                    _LOGGER.warning("万和云连接中断（连续第 %s 次）：%s", self._fail_count, err)
+                else:
+                    _LOGGER.debug("万和云连接中断：%s", err)
             if self._stop:
                 break
             _LOGGER.info("%s 秒后重连万和云", self._retry_delay)
@@ -600,17 +884,27 @@ class VanwardWSClient:
     async def _async_refresh_token(self) -> None:
         """重连前刷新 token（旧 token 在 ws 建立后即失效）."""
         if self._uuid and self._token:
-            refreshed = await async_auto_login(self.hass, self._uuid, self._token)
-            if refreshed.get(CONF_TOKEN):
-                self._token = refreshed[CONF_TOKEN]
-                self._uuid = refreshed.get(CONF_UUID, self._uuid)
-                self._domain = refreshed.get(CONF_WS_DOMAIN, self._domain)
-                return
+            try:
+                refreshed = await async_auto_login(self.hass, self._uuid, self._token)
+            except VanwardError as err:
+                # 自动刷新失败（token 过期 / 服务端拒绝 / 网络异常）时，
+                # 下面还有账号密码兜底，不能直接拿旧 token 反复重连。
+                _LOGGER.debug("自动刷新 token 失败，尝试账号密码：%s", err)
+            else:
+                if refreshed.get(CONF_TOKEN):
+                    self._token = refreshed[CONF_TOKEN]
+                    self._uuid = refreshed.get(CONF_UUID, self._uuid)
+                    self._domain = _normalize_domain(
+                        refreshed.get(CONF_WS_DOMAIN, self._domain)
+                    )
+                    return
         if self._mobile and self._password:
             login = await async_login(self.hass, self._mobile, self._password)
             self._uuid = login[CONF_UUID]
             self._token = login[CONF_TOKEN]
-            self._domain = login.get(CONF_WS_DOMAIN, self._domain)
+            self._domain = _normalize_domain(
+                login.get(CONF_WS_DOMAIN, self._domain)
+            )
 
     async def _async_session(self) -> None:
         """完成一次「刷新 token + 连接 + 登录 + 持续收包」."""
@@ -621,15 +915,24 @@ class VanwardWSClient:
 
         ws = await _async_ws_connect(self.hass, self._domain)
         self._ws = ws
+        # TCP 连上不等于登录成功；登录响应回来才重新置 True
+        self._login_ok = False
         self._notify_connection()
-        self._retry_delay = 10
         heartbeat: asyncio.Task | None = None
         try:
             await ws.send_bytes(pack_frame(OP_LOGIN, {"Id": self._uuid, "Token": self._token}))
             heartbeat = self.hass.async_create_task(self._async_heartbeat(ws))
             async for message in ws:
-                if message.type == aiohttp.WSMsgType.BINARY:
-                    self._handle_frame(message.data)
+                raw = frame_bytes(message)
+                if raw is not None:
+                    self._handle_frame(raw)
+                elif message.type == aiohttp.WSMsgType.TEXT:
+                    _LOGGER.error(
+                        "万和云返回文本错误：%s（断开后刷新 token 重连）",
+                        str(getattr(message, "data", ""))[:200],
+                    )
+                    await self._async_close()
+                    break
                 elif message.type in (
                     aiohttp.WSMsgType.CLOSED,
                     aiohttp.WSMsgType.CLOSING,
@@ -640,8 +943,8 @@ class VanwardWSClient:
             if heartbeat is not None:
                 heartbeat.cancel()
             await self._async_close()
-            self._online = False
-            self._dispatch_state()
+            # 不立刻置离线：先给宽限期，避免频繁重连时在线/离线来回跳
+            self._schedule_offline()
             self._notify_connection()
 
     async def _async_heartbeat(self, ws: aiohttp.ClientWebSocketResponse) -> None:
@@ -651,7 +954,8 @@ class VanwardWSClient:
                 await asyncio.sleep(HEARTBEAT_INTERVAL)
                 if ws.closed:
                     return
-                await ws.send_bytes(pack_frame(OP_HEARTBEAT))
+                async with self._send_lock:
+                    await ws.send_bytes(pack_frame(OP_HEARTBEAT))
         except asyncio.CancelledError:
             raise
         except Exception as err:  # noqa: BLE001 - 心跳失败即触发重连
@@ -667,12 +971,21 @@ class VanwardWSClient:
         """处理收到的一帧."""
         opcode, payload, text = unpack_frame(raw)
         if opcode == OP_LOGIN:
-            if isinstance(payload, dict) and payload.get("Code") not in (0, None):
+            if isinstance(payload, dict) and not _code_ok(payload.get("Code")):
                 # 有些服务端版本把 token 失效放在 JSON 的 Code 里，而不是纯文本
                 message = str(payload.get("Message") or payload.get("message") or payload.get("Code"))
                 _LOGGER.error("万和云登录被拒绝：%s（刷新 token 后重连）", message)
-                self.hass.async_create_task(self._async_close())
+                if getattr(self, "_session", None) is None:
+                    self.hass.async_create_task(self._async_close())
                 return
+            if text and not payload:
+                # token 失效等：主动断开，让主循环刷新 token 后重连
+                _LOGGER.error("万和云登录被拒绝：%s（刷新 token 后重连）", text)
+                if getattr(self, "_session", None) is None:
+                    self.hass.async_create_task(self._async_close())
+                return
+            # 登录成功（哪怕这次响应里没带本设备）就重置退避并撤销离线判定
+            self._mark_login_ok()
             for item in _extract_device_items(payload):
                 device = normalize_device(item)
                 if device[CONF_DEVICE_ID] != self._device_id:
@@ -682,6 +995,12 @@ class VanwardWSClient:
                 self._series = device[CONF_SERIES] or self._series
                 if device["status"]:
                     self._apply_read_status(device["status"])
+                elif self._read_status is not None:
+                    # 登录响应说设备离线、但没带状态：用旧数组补发一次 online=False，
+                    # 让「云端状态」等实体不要一直停在在线。
+                    self._dispatch_state()
+                else:
+                    self._dispatch_offline_only()
                 _LOGGER.info(
                     "万和云已登录：%s（%s %s）%s",
                     device[CONF_ALIAS] or device[CONF_DEVICE_TYPE] or self._device_id,
@@ -690,26 +1009,25 @@ class VanwardWSClient:
                     "在线" if self._online else "离线",
                 )
                 return
-            if text and not payload:
-                # token 失效等：主动断开，让主循环刷新 token 后重连
-                _LOGGER.error("万和云登录被拒绝：%s（刷新 token 后重连）", text)
-                self.hass.async_create_task(self._async_close())
-                return
-            _LOGGER.warning("登录响应里没有找到设备 %s", self._device_id)
+            _LOGGER.debug("登录响应里没有找到设备 %s（服务端可能分批下发）", self._device_id)
         elif opcode == OP_STATUS_REPORT:
             if str(payload.get("Id") or "") != self._device_id:
                 return
             status = payload.get("Status")
             if isinstance(status, list) and status:
                 self._online = True
+                self._mark_alive()
                 self._apply_read_status(status)
         elif opcode == OP_DEVICE_HEARTBEAT:
             if str(payload.get("Id") or "") != self._device_id:
                 return
             self._online = True
+            self._mark_alive()
             # 设备定时心跳：顺手补发一次缓存状态，
             # 避免实体比首包登录响应晚创建时一直显示旧值
             if self._last_state is not None:
+                # 设备心跳说明它活着，补发的缓存状态也要把 online 改回 True
+                self._last_state["online"] = True
                 async_dispatcher_send(self.hass, self._signal, self._last_state)
 
     def _apply_read_status(self, status: list[int]) -> None:
@@ -723,7 +1041,7 @@ class VanwardWSClient:
         self._dispatch_state()
 
     def _build_write_status(self, read: list[int]) -> list[int]:
-        """读状态（36 项）按社区逆向往写状态（12 项）.""" 
+        """读状态（36 项）按官方 App / 社区逆向往写状态（19 项）.""" 
 
         def idx(index: int) -> int:
             return int(read[index]) if index < len(read) else 0
@@ -732,15 +1050,23 @@ class VanwardWSClient:
             idx(_READ_POWER),
             idx(_READ_MODE),
             idx(_READ_SET_TEMP),
-            idx(_READ_UNKNOWN_25),
+            idx(_READ_WATER_FLOW),
             idx(_READ_UNKNOWN_4),
             idx(_READ_CRUISE),
             idx(_READ_CRUISE_TEMP),
             idx(_READ_UNKNOWN_20),
             idx(_READ_UNKNOWN_21),
-            0,  # 触发一次零冷水巡航，1 为触发
-            0,  # 固定为 0
+            idx(_READ_APPOINT),
+            idx(_READ_UNKNOWN_34),
             idx(_READ_RESERVE),
+            # 官方 App 19 项写数组的后 7 位；前 12 位与旧版完全一致
+            idx(_READ_UNKNOWN_30),
+            idx(_READ_UNKNOWN_31),
+            idx(_READ_UNKNOWN_32),
+            idx(_READ_UNKNOWN_38),
+            idx(_READ_UNKNOWN_39),
+            idx(_READ_UNKNOWN_40),
+            idx(_READ_UNKNOWN_47),
         ]
 
     def _dispatch_state(self) -> None:
@@ -748,6 +1074,18 @@ class VanwardWSClient:
         if self._read_status is None:
             return
         state = self.parse_state(self._read_status, online=self._online)
+        self._last_state = state
+        async_dispatcher_send(self.hass, self._signal, state)
+
+    def _dispatch_offline_only(self) -> None:
+        """还没收到过状态、但登录响应已明确离线：只推在线标志."""
+        state = {
+            "switch": "",
+            "power": False,
+            "raw": [],
+            "source": "cloud",
+            "online": self._online,
+        }
         self._last_state = state
         async_dispatcher_send(self.hass, self._signal, state)
 
@@ -759,20 +1097,40 @@ class VanwardWSClient:
             return int(read[index]) if index < len(read) else 0
 
         cruise = idx(_READ_CRUISE)
-        cruise_name = _CRUISE_NAMES.get(cruise & 0x0F, f"未知模式({cruise})")
-        if cruise & 0x20:
-            cruise_name = f"水增压 {cruise_name}"
+        zero_cold_mode = cruise & _CLOUD_MODE_MASK
+        mode_name = _CRUISE_NAMES.get(zero_cold_mode, f"未知模式({zero_cold_mode})")
+        if cruise & _CLOUD_FLAG_SINGLE_CRUISE:
+            # App 的零冷水标题在单巡航时直接显示「单巡航」，优先于低 4 位模式
+            cruise_name = "单巡航"
+        elif cruise & _CLOUD_FLAG_BOOST:
+            cruise_name = f"水增压 {mode_name}"
+        else:
+            cruise_name = mode_name
+        bath_code = idx(_READ_MODE)
 
         return {
             "switch": "打开" if idx(_READ_POWER) else "关闭",
             "power": bool(idx(_READ_POWER)),
             "set_temp": idx(_READ_SET_TEMP),
+            # 燃气热水器实时参数：7 出水温度、12 进水温度、13 风机转速、25 水流量
+            "current_temp": idx(_READ_OUTLET_TEMP),
+            "inlet_temp": idx(_READ_INLET_TEMP),
+            "fan_rpm": idx(_READ_FAN_RPM),
+            "bath_mode_code": bath_code,
+            "bath_mode": BATH_MODES.get(bath_code, f"未知模式({bath_code})"),
             "cruise_mode": cruise_name,
-            "real_time_water": round(idx(_READ_REAL_WATER) / 10, 2),
+            "cruise_mode_code": cruise,
+            "zero_cold_mode": zero_cold_mode,
+            "single_cruise": bool(cruise & _CLOUD_FLAG_SINGLE_CRUISE),
+            "water_boost": bool(cruise & _CLOUD_FLAG_BOOST),
+            # 11 是热负荷 ×0.1，不是实时产水量；实时水流量走 25（APK 直接显示原值）
+            "hot_labor": round(idx(_READ_HOT_LABOR) / 10, 2),
+            "real_time_water": round(idx(_READ_WATER_FLOW), 2),
             "real_time_gas": round(idx(_READ_REAL_GAS) / 10, 3),
             "total_water": round(idx(_READ_TOTAL_WATER) / 10, 2),
             "total_gas": round(idx(_READ_TOTAL_GAS) / 10, 3),
             "flags": idx(_READ_FLAGS),
+            "appoint": bool(idx(_READ_APPOINT)),
             # 非热水器设备只靠这几个通用键展示云端内容
             "raw": list(read),
             "source": "cloud",
@@ -787,41 +1145,77 @@ class VanwardWSClient:
 
     async def async_set_temperature(self, temperature: int) -> bool:
         """设置水温."""
-        return await self._async_write(_WRITE_TEMP, int(temperature))
+        try:
+            temperature = int(temperature)
+        except (TypeError, ValueError, OverflowError):
+            _LOGGER.warning("温度值不是整数：%s，已忽略", temperature)
+            return False
+        return await self._async_write(_WRITE_TEMP, temperature)
 
-    async def async_set_cruise_mode(self, mode: int, boost: bool | None = None) -> bool:
-        """设置零冷水巡航模式：0 关闭 / 1 全天候 / 2 点动，bit5 为水增压."""
+    async def async_set_cruise_mode(self, mode: int) -> bool:
+        """设置零冷水低 4 位模式：0 关闭 / 1 全天候 / 2 点动 / 3~4 预约."""
         if self._write_status is None:
             _LOGGER.warning("还没收到设备状态，巡航模式指令已忽略")
             return False
+        try:
+            mode = int(mode)
+        except (TypeError, ValueError, OverflowError):
+            _LOGGER.warning("巡航模式不是整数：%s，已忽略", mode)
+            return False
         current = self._write_status[_WRITE_CRUISE]
-        value = (current & 0xF0) | (int(mode) & 0x0F)
-        if boost is not None:
-            value = value | 0x20 if boost else value & ~0x20
+        value = (current & 0xF0) | (mode & _CLOUD_MODE_MASK)
         return await self._async_write(_WRITE_CRUISE, value)
 
     async def async_trigger_cruise(self) -> bool:
-        """触发一次零冷水巡航（热水器完成后自动停止）."""
-        return await self._async_write(9, 1)
+        """打开单巡航（bit7），与 App 的 clickCruise 一致，不碰低 4 位模式."""
+        return await self.async_set_single_cruise(True)
 
     async def async_set_bath_mode(self, code: int) -> bool:
         """切换卫浴模式（写状态下标 1）：1 普通 / 3 浴缸 / 17 洗漱 / 24 儿童浴 / 27 冷热浴."""
-        if int(code) not in BATH_MODES:
+        try:
+            code = int(code)
+        except (TypeError, ValueError, OverflowError):
             _LOGGER.warning("未知卫浴模式码 %s，指令已忽略", code)
             return False
-        return await self._async_write(1, int(code))
+        if code not in BATH_MODES:
+            _LOGGER.warning("未知卫浴模式码 %s，指令已忽略", code)
+            return False
+        return await self._async_write(1, code)
 
     async def async_set_boost(self, on: bool) -> bool:
-        """水增压：巡航位 bit5."""
-        current = self._write_status[_WRITE_CRUISE] if self._write_status else 0
-        return await self.async_set_cruise_mode(current & 0x0F, boost=on)
+        """水增压：零冷水字节 bit5，保留 bit7/bit6 与低 4 位模式."""
+        if self._write_status is None:
+            _LOGGER.warning("还没收到设备状态，水增压指令已忽略")
+            return False
+        current = self._write_status[_WRITE_CRUISE]
+        value = _set_cloud_cruise_flag(current, _CLOUD_FLAG_BOOST, on)
+        return await self._async_write(_WRITE_CRUISE, value)
 
     async def async_set_single_cruise(self, on: bool) -> bool:
-        """单巡航：云端只支持触发一次，关闭交给固件自己结束."""
-        if not on:
-            _LOGGER.info("云端通道不支持停止单巡航，已忽略（等固件自己结束）")
+        """单巡航：零冷水字节 bit7，保留 bit6/bit5 与低 4 位模式."""
+        if self._write_status is None:
+            _LOGGER.warning("还没收到设备状态，单巡航指令已忽略")
             return False
-        return await self.async_trigger_cruise()
+        current = self._write_status[_WRITE_CRUISE]
+        value = _set_cloud_cruise_flag(current, _CLOUD_FLAG_SINGLE_CRUISE, on)
+        return await self._async_write(_WRITE_CRUISE, value)
+
+    async def _async_send_payload(self, payload: dict[str, Any]) -> bool:
+        """发一帧 0x04；共用账号会话时借会话的连接发出去."""
+        session = getattr(self, "_session", None)
+        if session is not None:
+            return await session.async_send_payload(payload)
+        ws = self._ws
+        if ws is None or ws.closed:
+            _LOGGER.warning("万和云未连接，指令已忽略")
+            return False
+        async with self._send_lock:
+            try:
+                await ws.send_bytes(pack_frame(OP_UPDATE, payload))
+            except Exception as err:  # noqa: BLE001 - 发送失败等重连
+                _LOGGER.error("写设备状态失败：%s", err)
+                return False
+        return True
 
     async def _async_write(self, index: int, value: int) -> bool:
         """改一个写状态字段并整包下发."""
@@ -837,49 +1231,49 @@ class VanwardWSClient:
             _LOGGER.warning("状态值不是整数：%s，已忽略", value)
             return False
         ws = self._ws
-        if ws is None or ws.closed:
+        if getattr(self, "_session", None) is None and (ws is None or ws.closed):
             _LOGGER.warning("万和云未连接，指令已忽略")
             return False
 
-        async with self._send_lock:
-            new_status = list(self._write_status)
-            new_status[index] = number
-            mirror = _MIRROR.get(index)
-            payload = {
-                "Status": new_status,
-                "Id": self._device_id,
-                "MsgId": 1,
-                "Timestamp": int(time.time()),
-                "Model": self._model,
-                "Series": self._series,
-            }
-            try:
-                await ws.send_bytes(pack_frame(OP_UPDATE, payload))
-            except Exception as err:  # noqa: BLE001 - 发送失败等重连
-                _LOGGER.error("写设备状态失败：%s", err)
+        new_status = list(self._write_status)
+        new_status[index] = number
+        mirror = _MIRROR.get(index)
+        payload = {
+            "Status": new_status,
+            "Id": self._device_id,
+            "MsgId": 1,
+            "Timestamp": int(time.time()),
+            "Model": self._model,
+            "Series": self._series,
+        }
+        if not await self._async_send_payload(payload):
+            # ws 短暂断开时 App 同款 HTTP 接口仍可用，避免空调/开关控制直接失败
+            if not await self._async_send_status_http_compat(new_status):
                 return False
-            # 只有发送成功才改缓存，失败时保持原状态等重试
-            self._write_status = new_status
-            if (
-                mirror is not None
-                and self._read_status is not None
-                and mirror < len(self._read_status)
-            ):
-                self._read_status[mirror] = number
-
-        # 触发一次的标记用完就清掉，避免下次改温度又触发一次巡航
-        if index == 9:
-            self._write_status[9] = 0
+        # 只有发送成功才改缓存，失败时保持原状态等重试
+        self._write_status = new_status
+        if (
+            mirror is not None
+            and self._read_status is not None
+            and mirror < len(self._read_status)
+        ):
+            self._read_status[mirror] = number
 
         self._dispatch_state()
         _LOGGER.info("已下发状态：字段 %s = %s", index, value)
         return True
 
     # -------------------------------------------------------------- 非热水器通用控制
-    async def _async_send_update(self, values: list[int], *, update_cache: bool) -> bool:
+    async def _async_send_update(
+        self,
+        values: list[int],
+        *,
+        update_cache: bool,
+        http_fallback: bool = True,
+    ) -> bool:
         """下发一组状态值；短控制帧不改本地缓存，等设备 0x22 推送回读."""
         ws = self._ws
-        if ws is None or ws.closed:
+        if getattr(self, "_session", None) is None and (ws is None or ws.closed):
             _LOGGER.warning("万和云未连接，状态未下发")
             return False
         try:
@@ -891,19 +1285,16 @@ class VanwardWSClient:
             _LOGGER.warning("状态数组为空，已忽略")
             return False
 
-        async with self._send_lock:
-            payload = {
-                "Status": numbers,
-                "Id": self._device_id,
-                "MsgId": 1,
-                "Timestamp": int(time.time()),
-                "Model": self._model,
-                "Series": self._series,
-            }
-            try:
-                await ws.send_bytes(pack_frame(OP_UPDATE, payload))
-            except Exception as err:  # noqa: BLE001 - 发送失败等重连
-                _LOGGER.error("下发状态失败：%s", err)
+        payload = {
+            "Status": numbers,
+            "Id": self._device_id,
+            "MsgId": 1,
+            "Timestamp": int(time.time()),
+            "Model": self._model,
+            "Series": self._series,
+        }
+        if not await self._async_send_payload(payload):
+            if not http_fallback or not await self._async_send_status_http_compat(numbers):
                 return False
 
         if update_cache:
@@ -912,13 +1303,134 @@ class VanwardWSClient:
         _LOGGER.info("已下发状态：%s 项", len(numbers))
         return True
 
-    async def async_write_status(self, status: list[int]) -> bool:
+    async def async_write_status(
+        self, status: list[int], *, update_cache: bool = True
+    ) -> bool:
         """把完整状态数组整包写回云端（油烟机 / 灶具等非热水器用）.
 
         万和 App 对这些设备还有更短的「控制帧」，但长度与字段随品类不同；
         这个整包接口保留给没有专用控制帧的设备 / 用户自定义数组。
+        热水器服务下发时传 ``update_cache=False``：读状态下标与写数组不同，
+        不能拿写数组覆盖本地读缓存。
         """
-        return await self._async_send_update(status, update_cache=True)
+        return await self._async_send_update(status, update_cache=update_cache)
+
+    # -------------------------------------------------------------- 档案驱动控制
+    async def async_send_status_http(self, status: list[int]) -> bool:
+        """走 App 同款 HTTP 接口下发整包状态.
+
+        ``POST /api/user/sendCtrlCommandToDevice``，form-urlencoded，
+        字段只有 ``uuid / token / deviceId / command``，``command`` 是
+        Status 数组的逗号串（App 里就是 ``Status.toString()``），没有签名。
+        """
+        session = getattr(self, "_session", None)
+        uuid = session.uuid if session is not None else self._uuid
+        token = session.token if session is not None else self._token
+        if not uuid or not token or not self._device_id:
+            _LOGGER.debug("缺少 uuid / token / deviceId，跳过 HTTP 控制")
+            return False
+        try:
+            numbers = [int(value) for value in status]
+        except (TypeError, ValueError, OverflowError):
+            _LOGGER.warning("状态数组里有非数字，HTTP 控制已忽略：%s", status)
+            return False
+        if not numbers:
+            return False
+
+        session = async_get_clientsession(self.hass)
+        payload = {
+            "uuid": uuid,
+            "token": token,
+            "deviceId": self._device_id,
+            "command": ",".join(str(value) for value in numbers),
+        }
+        try:
+            async with session.post(
+                SEND_CMD_URL,
+                data=payload,
+                headers={"Accept": "application/json, text/plain, */*"},
+                timeout=_CTRL_HTTP_TIMEOUT,
+            ) as response:
+                text = await response.text()
+                http_status = response.status
+        except (aiohttp.ClientError, asyncio.TimeoutError, OSError) as err:
+            _LOGGER.debug("HTTP 控制请求失败：%s", err)
+            return False
+
+        if http_status != 200:
+            _LOGGER.warning("HTTP 控制返回 %s：%s", http_status, text[:120])
+            return False
+        try:
+            data = json.loads(text)
+        except ValueError:
+            data = None
+        if isinstance(data, dict):
+            code = data.get("Code")
+            if not _code_ok(code):
+                _LOGGER.warning(
+                    "HTTP 控制被拒绝：%s",
+                    data.get("Message") or data.get("Msg") or code,
+                )
+                return False
+        return True
+
+    async def _async_send_status_http_compat(self, status: list[int]) -> bool:
+        """HTTP 控制兼容层：19 项失败时回退旧版 12 项，照顾老机型."""
+        if await self.async_send_status_http(status):
+            return True
+        if len(status) > 12:
+            _LOGGER.info("19 项 HTTP 控制失败，回退旧版 12 项再试一次")
+            return await self.async_send_status_http(status[:12])
+        return False
+
+    async def async_write_profile(self, profile, index: int, value: int) -> bool:
+        """按档案改一位并整包下发（HTTP 优先，失败回退 websocket）."""
+        if not self._read_status:
+            _LOGGER.warning("还没收到设备状态，档案控制已忽略；等一次状态推送后重试")
+            return False
+        try:
+            index = int(index)
+            value = int(value)
+        except (TypeError, ValueError, OverflowError):
+            return False
+        status = profile.build_write(self._read_status)
+        if not status:
+            _LOGGER.warning("档案 %s 没有定义 write_map，无法下发", getattr(profile, "id", ""))
+            return False
+        if index < 0 or index >= len(status):
+            _LOGGER.warning(
+                "档案 %s 的写下标 %s 超出写数组长度 %s，已忽略",
+                getattr(profile, "id", ""),
+                index,
+                len(status),
+            )
+            return False
+        status[index] = value
+
+        if await self.async_send_status_http(status):
+            _LOGGER.info(
+                "已通过 HTTP 下发档案 %s：写 %s = %s（共 %s 项）",
+                getattr(profile, "id", ""),
+                index,
+                value,
+                len(status),
+            )
+            return True
+        _LOGGER.debug("HTTP 控制未成功，回退 websocket 整包下发")
+        # HTTP 已经试过一次，websocket 失败时不要再走一遍 HTTP，
+        # 避免同一个失败请求重复打两轮拖慢实体动作。
+        ok = await self._async_send_update(
+            status, update_cache=False, http_fallback=False
+        )
+        if ok:
+            _LOGGER.info(
+                "已通过 websocket 下发档案 %s：写 %s = %s（共 %s 项）",
+                getattr(profile, "id", ""),
+                index,
+                value,
+                len(status),
+            )
+        return ok
 
     # -------------------------------------------------------------- 烟机专用控制帧（实测）
     def range_hood_command(self, **changes: int) -> list[int]:
@@ -944,7 +1456,14 @@ class VanwardWSClient:
             "speed": idx(6) or 2,
             "delay": 1 if idx(8) else 0,
         }
-        values.update({key: int(value) for key, value in changes.items() if value is not None})
+        for key, value in changes.items():
+            if value is None:
+                continue
+            try:
+                values[key] = int(value)
+            except (TypeError, ValueError, OverflowError):
+                _LOGGER.warning("烟机控制字段 %s 不是整数：%s，已忽略整帧", key, value)
+                return []
         return [
             values["power"],
             values["light"],
@@ -960,7 +1479,7 @@ class VanwardWSClient:
 
     async def async_set_range_hood(self, **changes: int) -> bool:
         """下发烟机控制帧（开机 / 照明 / 模式 / 风速 / 延时）."""
-        if self._read_status is None:
+        if not self._read_status:
             _LOGGER.warning("还没收到烟机状态，控制指令已忽略；等一次状态推送后重试")
             return False
         power_cmd = changes.get("power")
@@ -975,13 +1494,13 @@ class VanwardWSClient:
             except (TypeError, ValueError, OverflowError):
                 _LOGGER.warning("烟机电源字段不是整数：%s，已忽略", power_cmd)
                 return False
-            if requested_power != 1 and not self._range_hood_power_on():
-                # 显式要求关机时，已经关机就无需再下发
-                _LOGGER.warning("烟机已关闭，关机指令已忽略")
-                return False
-        return await self._async_send_update(
-            self.range_hood_command(**changes), update_cache=False
-        )
+            if requested_power != 1:
+                # 实测关机必须发全 0 完整状态数组，10 项短帧的关机码不生效。
+                return await self.async_set_range_hood_power(False)
+        command = self.range_hood_command(**changes)
+        if not command:
+            return False
+        return await self._async_send_update(command, update_cache=False)
 
     def _range_hood_power_on(self) -> bool:
         """回读电源位（Status[1]）."""
@@ -995,16 +1514,18 @@ class VanwardWSClient:
 
     async def async_set_range_hood_power(self, on: bool) -> bool:
         """烟机开关：开机用短控制帧，关机用全 0 状态（实测关机码单独下发不生效）."""
-        if self._read_status is None:
+        if not self._read_status:
             _LOGGER.warning("还没收到烟机状态，开关指令已忽略；等一次状态推送后重试")
             return False
         if on:
             return await self.async_set_range_hood(power=1)
         return await self.async_write_status([0] * len(self._read_status))
 
-    async def async_set_status_index(self, index: int, value: int) -> bool:
+    async def async_set_status_index(
+        self, index: int, value: int, *, update_cache: bool = True
+    ) -> bool:
         """改状态数组里的一个下标并整包下发（非热水器通用控制）."""
-        if self._read_status is None:
+        if not self._read_status:
             _LOGGER.warning("还没收到设备状态，无法按原数组下发；等一次状态推送后重试")
             return False
         try:
@@ -1019,4 +1540,388 @@ class VanwardWSClient:
         while len(status) <= index:
             status.append(0)
         status[index] = value
-        return await self.async_write_status(status)
+        return await self.async_write_status(status, update_cache=update_cache)
+
+
+# ---------------------------------------------------------------- 账号级会话
+
+
+class VanwardAccountSession:
+    """一个万和账号只保持一条云端连接，多台设备共用登录态.
+
+    万和云端同一账号只允许一个 ws 在线：以前每条配置条目各连一条，
+    第二条登录会把第一条踢掉，两条连接互相重连，界面就「在线 / 离线」
+    反复跳。现在所有条目按账号（手机号）挂在同一个会话上：
+
+    * 只有会话持有 websocket / token / 重连循环；
+    * 登录响应的 ``Devices[]`` 广播给每个条目，由各自的客户端只挑自己的设备；
+    * 控制指令也由条目组好帧，交给会话统一发出去。
+    """
+
+    def __init__(self, hass: HomeAssistant, key: str, data: dict[str, Any]) -> None:
+        """Initialize the shared session."""
+        self.hass = hass
+        self.key = key
+        self._mobile = str(data.get(CONF_MOBILE) or "")
+        self._password = str(data.get(CONF_ACCOUNT_PASSWORD) or "")
+        self._uuid = str(data.get(CONF_UUID) or "")
+        self._token = str(data.get(CONF_TOKEN) or "")
+        self._domain = _normalize_domain(data.get(CONF_WS_DOMAIN))
+
+        self._members: dict[str, VanwardWSClient] = {}
+        self._ws: aiohttp.ClientWebSocketResponse | None = None
+        self._task: asyncio.Task | None = None
+        self._send_lock = asyncio.Lock()
+        self._stop = True
+        self._login_ok = False
+        self._last_ok = 0.0
+        self._fail_count = 0
+        self._retry_delay = 10
+        # 服务端可能把设备分批放在多个登录帧里，全部缓存并回放给后加入的条目
+        self._login_frames: list[bytes] = []
+        self._devices: list[dict[str, Any]] = []
+
+    # -------------------------------------------------------------- 基本信息
+
+    @property
+    def uuid(self) -> str:
+        """当前账号的 uuid（token 刷新后会变）."""
+        return self._uuid
+
+    @property
+    def token(self) -> str:
+        """当前账号的 token（由会话统一刷新）."""
+        return self._token
+
+    @property
+    def password(self) -> str:
+        """账号密码（配置流程给新条目补齐凭据，避免只剩 token）."""
+        return self._password
+
+    @property
+    def domain(self) -> str:
+        """当前 ws 域名（token 刷新时可能更新）."""
+        return self._domain
+
+    @property
+    def devices(self) -> list[dict[str, Any]]:
+        """最近一次登录响应里的全部设备（配置流程直接复用，不再重复登录）."""
+        return [dict(device) for device in self._devices]
+
+    @property
+    def connected(self) -> bool:
+        """ws 是否已连上."""
+        return self._ws is not None and not self._ws.closed
+
+    @property
+    def available(self) -> bool:
+        """连接且登录成功，或刚断线仍在宽限期内."""
+        if self.connected and self._login_ok:
+            return True
+        if not self._last_ok:
+            return False
+        return time.monotonic() - self._last_ok < OFFLINE_GRACE_SECONDS
+
+    # -------------------------------------------------------------- 成员管理
+
+    def register(self, client: VanwardWSClient) -> None:
+        """把一条配置条目挂到本账号；已有登录帧就立即回放给它."""
+        member_key = client._entry_id or client._device_id
+        self._members[member_key] = client
+        client._session = self
+        # 先注册的条目可能没存账号密码，后来者补上，保证断线后还能重新登录
+        if client._password:
+            self._password = client._password
+        if client._mobile:
+            self._mobile = client._mobile
+        if not self._uuid and client._uuid:
+            self._uuid = client._uuid
+        if self._login_frames:
+            # 新条目晚于连接建立时，用缓存的登录帧补齐型号 / 在线 / 状态
+            for frame in list(self._login_frames):
+                client._handle_frame(frame)
+        if not self.connected:
+            # 会话当前断线：回放的是旧状态，按宽限期到点后标离线
+            client._schedule_offline()
+        client._notify_connection()
+
+    def unregister(self, client: VanwardWSClient) -> None:
+        """条目卸载时摘掉；最后一条摘掉后才断开连接."""
+        member_key = client._entry_id or client._device_id
+        if self._members.get(member_key) is client:
+            self._members.pop(member_key, None)
+        if getattr(client, "_session", None) is self:
+            client._session = None
+
+    def _notify_connections(self) -> None:
+        """连接变化时让每个条目的实体重算 available."""
+        for client in list(self._members.values()):
+            client._notify_connection()
+
+    # -------------------------------------------------------------- 生命周期
+
+    async def async_start(self) -> None:
+        """启动唯一的后台连接任务."""
+        if self._task is not None and not self._task.done():
+            return
+        self._stop = False
+        creator = getattr(self.hass, "async_create_background_task", None)
+        if creator is not None:
+            self._task = creator(self._async_run(), "vanward account websocket")
+        else:  # 老版本 HA
+            self._task = self.hass.async_create_task(self._async_run())
+
+    async def async_stop_if_empty(self) -> None:
+        """没有条目再用这个账号时才停止."""
+        if self._members:
+            return
+        await self.async_stop()
+
+    async def async_stop(self) -> None:
+        """停止连接并从账号表里摘掉."""
+        self._stop = True
+        task, self._task = self._task, None
+        if task is not None:
+            task.cancel()
+            try:
+                await task
+            except asyncio.CancelledError:
+                pass
+        await self._async_close()
+        store = getattr(self.hass, "data", {}).get(ACCOUNT_SESSIONS_KEY, {})
+        if store.get(self.key) is self:
+            store.pop(self.key, None)
+
+    async def _async_close(self) -> None:
+        """关掉当前 ws."""
+        ws, self._ws = self._ws, None
+        if ws is not None:
+            try:
+                await ws.close()
+            except Exception:  # noqa: BLE001 - 关闭失败无影响
+                pass
+
+    async def _async_run(self) -> None:
+        """自动重连主循环（整个账号只有这一条）."""
+        while not self._stop:
+            try:
+                await self._async_session()
+            except asyncio.CancelledError:
+                raise
+            except Exception as err:  # noqa: BLE001 - 任何异常都只影响本次连接
+                self._fail_count += 1
+                if self._fail_count >= 3:
+                    _LOGGER.warning("万和云账号连接中断（连续第 %s 次）：%s", self._fail_count, err)
+                else:
+                    _LOGGER.debug("万和云账号连接中断：%s", err)
+            if self._stop:
+                break
+            _LOGGER.info(
+                "%s 秒后重连万和云（账号 %s）",
+                self._retry_delay,
+                mask_mobile(self._mobile) or self._uuid,
+            )
+            await asyncio.sleep(self._retry_delay)
+            self._retry_delay = min(self._retry_delay * 2, 300)
+
+    async def _async_refresh_token(self) -> None:
+        """重连前刷新 token（旧 token 在 ws 建立后即失效）."""
+        if self._uuid and self._token:
+            try:
+                refreshed = await async_auto_login(self.hass, self._uuid, self._token)
+            except VanwardError as err:
+                # 自动刷新失败（token 过期 / 服务端拒绝 / 网络异常）时，
+                # 下面还有账号密码兜底，不能直接拿旧 token 反复重连。
+                _LOGGER.debug("自动刷新 token 失败，尝试账号密码：%s", err)
+            else:
+                if refreshed.get(CONF_TOKEN):
+                    self._token = refreshed[CONF_TOKEN]
+                    self._uuid = refreshed.get(CONF_UUID, self._uuid)
+                    self._domain = _normalize_domain(
+                        refreshed.get(CONF_WS_DOMAIN, self._domain)
+                    )
+                    return
+        if self._mobile and self._password:
+            login = await async_login(self.hass, self._mobile, self._password)
+            self._uuid = login[CONF_UUID]
+            self._token = login[CONF_TOKEN]
+            self._domain = _normalize_domain(
+                login.get(CONF_WS_DOMAIN, self._domain)
+            )
+
+    async def _async_session(self) -> None:
+        """刷新 token -> 连接 -> 登录 -> 持续收包，并把帧广播给各条目."""
+        try:
+            await self._async_refresh_token()
+        except VanwardError as err:
+            _LOGGER.debug("刷新 token 失败，直接用现有 token 连接：%s", err)
+
+        # 先清掉上一次的登录成功标记：TCP 连上但登录响应还没回来时，
+        # 不能让实体拿旧标记误判为「已登录」。
+        self._login_ok = False
+        ws = await _async_ws_connect(self.hass, self._domain)
+        self._ws = ws
+        # 每次新连接重新积累登录帧，避免回放上一次连接的过期状态
+        self._login_frames = []
+        self._devices = []
+        self._notify_connections()
+        heartbeat: asyncio.Task | None = None
+        try:
+            async with self._send_lock:
+                await ws.send_bytes(
+                    pack_frame(OP_LOGIN, {"Id": self._uuid, "Token": self._token})
+                )
+            heartbeat = self.hass.async_create_task(self._async_heartbeat(ws))
+            async for message in ws:
+                raw = frame_bytes(message)
+                if raw is not None:
+                    self._handle_frame(raw)
+                elif message.type == aiohttp.WSMsgType.TEXT:
+                    _LOGGER.error(
+                        "万和云返回文本错误：%s（断开后刷新 token 重连）",
+                        str(getattr(message, "data", ""))[:200],
+                    )
+                    await self._async_close()
+                    break
+                elif message.type in (
+                    aiohttp.WSMsgType.CLOSED,
+                    aiohttp.WSMsgType.CLOSING,
+                    aiohttp.WSMsgType.ERROR,
+                ):
+                    break
+        finally:
+            if heartbeat is not None:
+                heartbeat.cancel()
+            await self._async_close()
+            # 不立刻置离线：各条目按宽限期自己延迟判定
+            for client in list(self._members.values()):
+                client._schedule_offline()
+            self._notify_connections()
+
+    async def _async_heartbeat(self, ws: aiohttp.ClientWebSocketResponse) -> None:
+        """定时发心跳，断了自己退出让主循环重连."""
+        try:
+            while not ws.closed:
+                await asyncio.sleep(HEARTBEAT_INTERVAL)
+                if ws.closed:
+                    return
+                async with self._send_lock:
+                    await ws.send_bytes(pack_frame(OP_HEARTBEAT))
+        except asyncio.CancelledError:
+            raise
+        except Exception as err:  # noqa: BLE001 - 心跳失败即触发重连
+            _LOGGER.debug("账号心跳发送失败：%s", err)
+            try:
+                await ws.close()
+            except Exception:  # noqa: BLE001
+                pass
+
+    # -------------------------------------------------------------- 收包 / 发送
+
+    def _handle_frame(self, raw: bytes) -> None:
+        """账号级收包：解析登录响应，然后把原帧广播给每个条目."""
+        opcode, payload, text = unpack_frame(raw)
+        if opcode == OP_LOGIN:
+            if isinstance(payload, dict) and not _code_ok(payload.get("Code")):
+                message = str(
+                    payload.get("Message") or payload.get("message") or payload.get("Code")
+                )
+                _LOGGER.error("万和云登录被拒绝：%s（刷新 token 后重连）", message)
+                self.hass.async_create_task(self._async_close())
+                return
+            if text and not payload:
+                _LOGGER.error("万和云登录被拒绝：%s（刷新 token 后重连）", text)
+                self.hass.async_create_task(self._async_close())
+                return
+            self._login_ok = True
+            self._last_ok = time.monotonic()
+            self._retry_delay = 10
+            self._fail_count = 0
+            first_frame = not self._login_frames
+            self._login_frames.append(raw)
+            # 设备多时首批帧不能丢，后加入的条目要能回放到自己的最新状态
+            if len(self._login_frames) > 100:
+                self._login_frames.pop(0)
+            known = {
+                str(device.get(CONF_DEVICE_ID) or ""): device
+                for device in self._devices
+            }
+            for item in _extract_device_items(payload):
+                device = normalize_device(item)
+                if device.get(CONF_DEVICE_ID):
+                    known[device[CONF_DEVICE_ID]] = device
+            self._devices = list(known.values())
+            if first_frame:
+                _LOGGER.info(
+                    "万和云账号已登录：%s 台设备（一次登录，多设备共用）",
+                    len(self._devices),
+                )
+            else:
+                _LOGGER.debug(
+                    "万和云登录响应续帧：累计 %s 台设备", len(self._devices)
+                )
+        if opcode in (OP_LOGIN, OP_STATUS_REPORT, OP_DEVICE_HEARTBEAT):
+            self._last_ok = time.monotonic()
+
+        for client in list(self._members.values()):
+            client._handle_frame(raw)
+
+    async def async_send_payload(self, payload: dict[str, Any]) -> bool:
+        """用账号连接发一帧 0x04."""
+        ws = self._ws
+        if ws is None or ws.closed:
+            _LOGGER.warning("万和云未连接，指令已忽略")
+            return False
+        if not self._login_ok:
+            _LOGGER.warning("万和云尚未登录成功，指令已忽略")
+            return False
+        async with self._send_lock:
+            try:
+                await ws.send_bytes(pack_frame(OP_UPDATE, payload))
+            except Exception as err:  # noqa: BLE001 - 发送失败等重连
+                _LOGGER.error("写设备状态失败：%s", err)
+                return False
+        return True
+
+    async def async_wait_devices(self, timeout: float = 10.0) -> list[dict[str, Any]]:
+        """等第一次登录响应里的设备列表（配置流程复用账号时用）."""
+        deadline = time.monotonic() + timeout
+        while not self._devices and not self._stop and time.monotonic() < deadline:
+            await asyncio.sleep(0.2)
+        return self.devices
+
+
+def async_get_account_session(
+    hass: HomeAssistant, data: dict[str, Any]
+) -> VanwardAccountSession:
+    """按账号取（或创建）唯一的会话；同一手机号永远只有一条 ws."""
+    key = str(
+        data.get(CONF_MOBILE)
+        or data.get(CONF_UUID)
+        or data.get(CONF_DEVICE_ID)
+        or "default"
+    )
+    store = hass.data.setdefault(ACCOUNT_SESSIONS_KEY, {})
+    session = store.get(key)
+    if session is None:
+        session = VanwardAccountSession(hass, key, data)
+        store[key] = session
+    return session
+
+
+def async_find_account_session(
+    hass: HomeAssistant, mobile: str = "", uuid: str = ""
+) -> VanwardAccountSession | None:
+    """配置流程里找已存在的账号会话，避免再登录一次."""
+    store = getattr(hass, "data", {}).get(ACCOUNT_SESSIONS_KEY, {})
+    if mobile:
+        session = store.get(mobile)
+        if session is not None:
+            return session
+    if uuid:
+        for session in store.values():
+            if session.uuid == uuid:
+                return session
+    # 既不按手机号也不按 uuid 命中时，不能随便拿「任意一个账号会话」：
+    # 那样会把别的账号的设备列表复用到当前条目。
+    return None

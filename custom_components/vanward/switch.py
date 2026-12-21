@@ -2,10 +2,13 @@
 
 热水器：功能位开关（单巡航 / 水增压）。
 本地通道直接改功能标志位（长数组 idx2）：单巡航 bit0（0x80）、水增压 bit2（0x20）。
-云端通道：单巡航只能触发一次（写状态 idx9=1），水增压写巡航位 bit5。
+云端通道改零冷水字节：单巡航 bit7（0x80）、水增压 bit5（0x20），低 4 位保留模式。
 
-非热水器（油烟机 / 灶具 / 洗碗机等）：没有公开字段表，用「云端电源」开关，
-在完整状态数组上按下标写开 / 关值（下标与开 / 关值可在集成「配置」里改）。
+非热水器（油烟机 / 灶具 / 洗碗机等）：
+
+* 命中档案（``profiles/*.json``）的品类，按档案建开关（电源 / 分层洗 …）；
+* 没有档案的品类退回「云端电源」开关，在完整状态数组上按下标写开 / 关值
+  （下标与开 / 关值可在集成「配置」里改）。
 """
 from __future__ import annotations
 
@@ -32,9 +35,18 @@ from .const import (
     is_range_hood,
 )
 from .mqtt_client import signal_connection_update, signal_state_update
+from .profile_entities import ProfileSwitch
 from .vanward_local import FLAG_BOOST, FLAG_SINGLE_CRUISE
 
 _LOGGER = logging.getLogger(__name__)
+
+
+def _safe_int(value, default: int) -> int:
+    """配置里手改坏的下标 / 值不要拖垮整个平台."""
+    try:
+        return int(value)
+    except (TypeError, ValueError, OverflowError):
+        return default
 
 
 async def async_setup_entry(
@@ -47,8 +59,15 @@ async def async_setup_entry(
     entry_data = data["entry_data"]
 
     if not bool(entry_data.get(CONF_IS_WATER_HEATER, True)):
-        entities = [VanwardCloudPowerSwitch(hass, data, entry.entry_id)]
-        if is_range_hood(entry_data):
+        profile = data.get("profile")
+        if profile is not None:
+            entities = [
+                ProfileSwitch(hass, data, entry.entry_id, profile, item)
+                for item in profile.fields_for("switch")
+            ]
+        else:
+            entities = [VanwardCloudPowerSwitch(hass, data, entry.entry_id)]
+        if is_range_hood(entry_data) and profile is None:
             entities.extend(
                 [
                     VanwardRangeHoodSwitch(
@@ -110,6 +129,7 @@ class VanwardFlagSwitch(SwitchEntity):
         self.local_client = local_client
         self._local_mode = control_mode == CONTROL_MODE_LOCAL
         self._mask = mask
+        self._suffix = suffix
         self._attr_name = name
         self._attr_icon = icon
         self._attr_unique_id = entity_unique_id(entry_data, suffix)
@@ -122,8 +142,8 @@ class VanwardFlagSwitch(SwitchEntity):
         if self._local_mode:
             return self.local_client is not None and self.local_client.available
         if self.ws_client is not None:
-            return self.ws_client.connected
-        return True
+            return self.ws_client.available
+        return False
 
     async def async_added_to_hass(self) -> None:
         """Subscribe to state updates."""
@@ -148,15 +168,28 @@ class VanwardFlagSwitch(SwitchEntity):
 
     @callback
     def _handle_state_update(self, state: dict) -> None:
-        """按功能位刷新开关状态."""
-        flags = state.get("flags")
-        if flags is None:
-            return
-        try:
-            value = bool(int(flags) & self._mask)
-        except (TypeError, ValueError, OverflowError):
-            return
-        if value != self._attr_is_on:
+        """按功能位刷新开关状态；云端单巡航/水增压在巡航字，不在 flags."""
+        value: bool | None = None
+        if state.get("source") == "cloud" and "cruise_mode_code" in state:
+            try:
+                code = int(state.get("cruise_mode_code") or 0)
+            except (TypeError, ValueError, OverflowError):
+                return
+            if self._suffix == "single_cruise":
+                value = bool(code & FLAG_SINGLE_CRUISE)
+            else:
+                value = bool(code & FLAG_BOOST)
+        else:
+            flags = state.get("flags")
+            if flags is None:
+                return
+            try:
+                value = bool(int(flags) & self._mask)
+            except (TypeError, ValueError, OverflowError):
+                return
+        if value is not None:
+            # 即使值没变也要写一次：设备首包到达通常晚于实体创建，
+            # 这一步同时让 available 从“登录前的不可用”刷新回来。
             self._attr_is_on = value
             self.async_write_ha_state()
 
@@ -170,13 +203,25 @@ class VanwardFlagSwitch(SwitchEntity):
 
     async def _async_apply(self, on: bool) -> None:
         if self._local_mode:
-            if self.local_client is not None:
-                await self.local_client.async_set_flag(self._mask, on)
-        elif self.ws_client is not None:
+            if self.local_client is None:
+                _LOGGER.warning("本地通道未启动，%s 未下发", self._attr_name)
+                return
+            ok = await self.local_client.async_set_flag(self._mask, on)
+        else:
+            if self.ws_client is None:
+                _LOGGER.warning("云端未连接，%s 未下发", self._attr_name)
+                return
             if self._mask == FLAG_SINGLE_CRUISE:
-                await self.ws_client.async_set_single_cruise(on)
+                ok = await self.ws_client.async_set_single_cruise(on)
             else:
-                await self.ws_client.async_set_boost(on)
+                ok = await self.ws_client.async_set_boost(on)
+        if not ok:
+            _LOGGER.warning(
+                "%s%s失败：设备未连接或还没收到状态",
+                self._attr_name,
+                "打开" if on else "关闭",
+            )
+            return
         _LOGGER.info("%s%s（%s）", self._attr_name, "打开" if on else "关闭",
                      "本地" if self._local_mode else "云端")
 
@@ -193,12 +238,35 @@ class VanwardCloudPowerSwitch(SwitchEntity):
         self.hass = hass
         self._entry_id = entry_id
         self.ws_client = data["ws_client"]
-        self._index = int(entry_data.get(CONF_POWER_INDEX, DEFAULT_POWER_INDEX))
-        self._on_value = int(
-            entry_data.get(CONF_POWER_ON_VALUE, DEFAULT_POWER_ON_VALUE)
+        self._index = max(
+            0,
+            min(
+                63,
+                _safe_int(
+                    entry_data.get(CONF_POWER_INDEX, DEFAULT_POWER_INDEX),
+                    DEFAULT_POWER_INDEX,
+                ),
+            ),
         )
-        self._off_value = int(
-            entry_data.get(CONF_POWER_OFF_VALUE, DEFAULT_POWER_OFF_VALUE)
+        self._on_value = max(
+            0,
+            min(
+                255,
+                _safe_int(
+                    entry_data.get(CONF_POWER_ON_VALUE, DEFAULT_POWER_ON_VALUE),
+                    DEFAULT_POWER_ON_VALUE,
+                ),
+            ),
+        )
+        self._off_value = max(
+            0,
+            min(
+                255,
+                _safe_int(
+                    entry_data.get(CONF_POWER_OFF_VALUE, DEFAULT_POWER_OFF_VALUE),
+                    DEFAULT_POWER_OFF_VALUE,
+                ),
+            ),
         )
         self._range_hood = is_range_hood(entry_data)
         self._attr_name = "云端电源"
@@ -210,7 +278,7 @@ class VanwardCloudPowerSwitch(SwitchEntity):
     @property
     def available(self) -> bool:
         """云端连接断开时置为不可用."""
-        return self.ws_client is not None and self.ws_client.connected
+        return self.ws_client is not None and self.ws_client.available
 
     @property
     def extra_state_attributes(self) -> dict:
@@ -248,10 +316,17 @@ class VanwardCloudPowerSwitch(SwitchEntity):
         """从完整状态数组里读出电源位."""
         raw = state.get("raw")
         if not raw or self._index >= len(raw):
+            # 数组还没到 / 本机状态不够长：不要继续显示上一次的开关状态
+            if self._attr_is_on is not None:
+                self._attr_is_on = None
+                self.async_write_ha_state()
             return
         try:
             value = int(raw[self._index])
         except (TypeError, ValueError, OverflowError):
+            if self._attr_is_on is not None:
+                self._attr_is_on = None
+                self.async_write_ha_state()
             return
         is_on = value == self._on_value
         if is_on != self._attr_is_on:
@@ -319,7 +394,7 @@ class VanwardRangeHoodSwitch(SwitchEntity):
     @property
     def available(self) -> bool:
         """云端连接断开时置为不可用."""
-        return self.ws_client is not None and self.ws_client.connected
+        return self.ws_client is not None and self.ws_client.available
 
     @property
     def extra_state_attributes(self) -> dict:
@@ -352,10 +427,17 @@ class VanwardRangeHoodSwitch(SwitchEntity):
         """按完整状态数组刷新开关."""
         raw = state.get("raw")
         if not raw or self._index >= len(raw):
+            # 数组还没到 / 不够长：清空，避免显示上一次的开关状态
+            if self._attr_is_on is not None:
+                self._attr_is_on = None
+                self.async_write_ha_state()
             return
         try:
             is_on = bool(int(raw[self._index]))
         except (TypeError, ValueError, OverflowError):
+            if self._attr_is_on is not None:
+                self._attr_is_on = None
+                self.async_write_ha_state()
             return
         if is_on != self._attr_is_on:
             self._attr_is_on = is_on

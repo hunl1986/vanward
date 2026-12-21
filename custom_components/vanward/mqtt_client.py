@@ -4,7 +4,7 @@ from __future__ import annotations
 import logging
 import threading
 import time
-from typing import Callable, Any
+from typing import Callable
 
 import paho.mqtt.client as mqtt
 
@@ -43,6 +43,7 @@ class MQTTClient:
         password: str = "",
         entry_id: str = "",
         topics: dict[str, str] | None = None,
+        tls: bool = False,
     ) -> None:
         """Initialize MQTT client."""
         self.hass = hass
@@ -52,6 +53,7 @@ class MQTTClient:
         self.password = password
         self.entry_id = entry_id
         self.topics = dict(topics or {})
+        self.tls = bool(tls)
         self._client: mqtt.Client | None = None
         self._connected = False
         self._connected_event = threading.Event()
@@ -97,12 +99,12 @@ class MQTTClient:
             password = self.password or ""
             if username:
                 self._client.username_pw_set(username, password if password else None)
+            if self.tls:
+                # 远程 broker 建议启用；使用系统 CA，端口通常为 8883
+                self._client.tls_set()
 
-            # 使用connect_async不阻塞
-            self._client.connect_async(self.host, self.port, keepalive=60)
-            self._client.loop_start()
-
-            # 预先添加订阅主题：只订阅本设备自己的命令主题（多台互不干扰）
+            # 先挂好回调表再启动网络线程：broker 连接很快时 on_connect
+            # 才能立刻订阅命令主题，不会漏到下一次重连。
             if self.topics:
                 default_topics = [
                     self.topics["temp_cmd"],
@@ -113,8 +115,11 @@ class MQTTClient:
             else:
                 default_topics = []
             for topic in default_topics:
-                if topic not in self._callbacks:
-                    self._callbacks[topic] = []
+                self._callbacks.setdefault(topic, [])
+
+            # 使用connect_async不阻塞
+            self._client.connect_async(self.host, self.port, keepalive=60)
+            self._client.loop_start()
 
             _LOGGER.info("MQTT client started connecting to %s:%s", self.host, self.port)
 
@@ -181,7 +186,7 @@ class MQTTClient:
 
             # 重新订阅所有主题
             qos = 2
-            for topic in self._callbacks.keys():
+            for topic in list(self._callbacks.keys()):
                 client.subscribe(topic, qos)
                 _LOGGER.debug("Subscribed to %s", topic)
 
@@ -202,11 +207,25 @@ class MQTTClient:
             _LOGGER.warning("Unexpected MQTT disconnection, will auto-reconnect")
 
     def _on_message(self, client, userdata, msg):
-        """On message received callback."""
+        """On message received callback.
+
+        命令主题只接受实时消息。broker 会在订阅时补发 retained 消息，
+        如果历史上有人把 heat / off 以 retain=True 发到命令主题，每次
+        重载集成（尤其云端切本地）都会把旧命令再执行一次，表现为热水器
+        自己开机。命令不是状态，必须忽略 retained 回放。
+        """
         try:
             payload = msg.payload.decode("utf-8")
             topic = msg.topic
             _LOGGER.debug("MQTT message received on %s: %s", topic, payload)
+
+            if bool(getattr(msg, "retain", False)):
+                _LOGGER.info(
+                    "忽略 MQTT 保留命令 %s=%s：命令主题不使用 retain，避免重载时重放旧指令",
+                    topic,
+                    payload,
+                )
+                return
 
             # 通知HA主线程处理命令
             self.hass.loop.call_soon_threadsafe(

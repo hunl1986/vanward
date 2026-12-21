@@ -10,11 +10,16 @@
 * **MQTT**（``mqtt_client.py``）：第 4 屏填写服务器后启用，负责状态发布与
   Home Assistant 自动发现；服务器地址留空则不启用。
 
-非热水器设备（油烟机、灶具、净水器 …）只建一个云端状态实体，
+非热水器设备（油烟机、灶具、净水器 …）默认只建一个云端状态实体，
 把云端 Status 数组原样放进属性里展示。
+
+1.4.0 起增加「设备档案」：`profiles/*.json` 用数据描述某品类的写数组
+（`write_map`）与每个字段的下标，命中档案的设备会额外得到电源 / 模式 /
+温度 / 数值 / 按钮等实体，控制优先走 App 同款 HTTP 整包接口，失败回退 ws。
 """
 from __future__ import annotations
 
+import ipaddress
 import json
 import logging
 from functools import partial
@@ -25,7 +30,6 @@ import voluptuous as vol
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import (
     CONF_HOST,
-    CONF_NAME,
     CONF_PASSWORD,
     CONF_PORT,
     CONF_USERNAME,
@@ -37,9 +41,8 @@ from homeassistant.helpers.dispatcher import async_dispatcher_connect
 from homeassistant.helpers.typing import ConfigType
 import homeassistant.helpers.config_validation as cv
 
-from .const import (  # noqa: F401 - 常量集中定义，统一在这里导出给各平台使用
+from .const import (
     CONF_ALIAS,
-    CONF_COMMANDS,
     CONF_CONTROL_MODE,
     CONF_DEVICE_ID,
     CONF_DEVICE_IP,
@@ -48,17 +51,11 @@ from .const import (  # noqa: F401 - 常量集中定义，统一在这里导出�
     CONF_IS_WATER_HEATER,
     CONF_MODEL,
     CONF_MOBILE,
-    CONF_NAMESPACE,
-    CONF_POWER_INDEX,
-    CONF_POWER_OFF_VALUE,
-    CONF_POWER_ON_VALUE,
+    CONF_MQTT_TLS,
+    CONF_SERIES,
     CONF_SW_VERSION,
-    CONF_USER_ID,
     CONTROL_MODE_CLOUD,
     CONTROL_MODE_LOCAL,
-    DEFAULT_POWER_INDEX,
-    DEFAULT_POWER_OFF_VALUE,
-    DEFAULT_POWER_ON_VALUE,
     DOMAIN,
     SERVICE_SET_STATUS,
     TOPIC_MODE_CMD,
@@ -72,6 +69,17 @@ from .const import (  # noqa: F401 - 常量集中定义，统一在这里导出�
 
 _LOGGER = logging.getLogger(__name__)
 
+
+def _is_lan_ip(value: str) -> bool:
+    """判断地址是否像局域网 IP（云端模式只对 LAN 地址补本地通道）."""
+    if not value:
+        return False
+    try:
+        address = ipaddress.ip_address(value)
+    except ValueError:
+        return False
+    return address.version == 4 and address.is_private and not address.is_loopback
+
 WATER_HEATER_PLATFORMS: list[Platform] = [
     Platform.CLIMATE,
     Platform.SENSOR,
@@ -79,7 +87,13 @@ WATER_HEATER_PLATFORMS: list[Platform] = [
     Platform.SELECT,
     Platform.SWITCH,
 ]
-OTHER_PLATFORMS: list[Platform] = [Platform.SENSOR, Platform.SWITCH, Platform.SELECT]
+OTHER_PLATFORMS: list[Platform] = [
+    Platform.SENSOR,
+    Platform.SWITCH,
+    Platform.SELECT,
+    Platform.NUMBER,
+    Platform.BUTTON,
+]
 
 CONFIG_SCHEMA = cv.empty_config_schema(DOMAIN)
 
@@ -114,6 +128,8 @@ async def async_handle_set_status(hass: HomeAssistant, call) -> None:
 
     targets: list[tuple[str, dict[str, Any]]] = []
     for key, info in entries.items():
+        if not isinstance(info, dict):
+            continue
         entry_data = info.get("entry_data") or {}
         if entry_id and key != entry_id:
             continue
@@ -137,23 +153,41 @@ async def async_handle_set_status(hass: HomeAssistant, call) -> None:
                 "热水器请直接用 climate 实体控制"
             )
 
-    for key, info in targets:
+    # 先整体校验，避免多台设备时写到一半才因为后面某台不合法而报错。
+    if not (isinstance(status, list) and status) and (index is None or value is None):
+        raise HomeAssistantError("请同时传 index 和 value，或直接传 status 数组")
+    for _key, info in targets:
         ws_client = info.get("ws_client")
         if ws_client is None:
             raise HomeAssistantError(
                 "这台设备当前不是云端控制（或云端还没启动），无法下发状态"
             )
+        entry_data = info.get("entry_data") or {}
+        if bool(entry_data.get(CONF_IS_WATER_HEATER, True)):
+            # 热水器的读数组（47 项）和写数组（19 项）下标含义不同，
+            # 通用服务按「读状态下标」改完再整包下发会写坏设备；请走 climate 实体。
+            raise HomeAssistantError(
+                "热水器不支持 vanward.set_status，请用 climate 实体控制；"
+                "该服务只用于非热水器设备"
+            )
+
+    for key, info in targets:
+        ws_client = info.get("ws_client")
+        update_cache = True
         if isinstance(status, list) and status:
-            ok = await ws_client.async_write_status(status)
-        elif index is not None and value is not None:
-            ok = await ws_client.async_set_status_index(index, value)
+            ok = await ws_client.async_write_status(status, update_cache=update_cache)
         else:
-            raise HomeAssistantError("请同时传 index 和 value，或直接传 status 数组")
+            ok = await ws_client.async_set_status_index(
+                index, value, update_cache=update_cache
+            )
         if not ok:
             raise HomeAssistantError(
                 "下发失败：云端未连接，或还没收到设备状态（等几秒再试）"
             )
-        _LOGGER.info("服务下发成功：%s 下标 %s = %s", key, index, value)
+        if isinstance(status, list) and status:
+            _LOGGER.info("服务下发成功：%s 整包 %s 项", key, len(status))
+        else:
+            _LOGGER.info("服务下发成功：%s 下标 %s = %s", key, index, value)
 
 
 def build_device_info(entry_data: dict[str, Any]) -> dict[str, Any]:
@@ -167,7 +201,7 @@ def build_device_info(entry_data: dict[str, Any]) -> dict[str, Any]:
         "manufacturer": "Vanward 万和",
         # 型号一栏带上设备类型，HA 里能直接看出是热水器还是抽油烟机
         "model": " ".join(part for part in (device_type, model) if part)
-        or "燃气热水器",
+        or "万和热水器",
     }
     if entry_data.get(CONF_SW_VERSION):
         info["sw_version"] = entry_data[CONF_SW_VERSION]
@@ -186,6 +220,10 @@ def mqtt_state_publisher(mqtt_client, topics: dict[str, str]):
 
     def _publish(state: dict[str, Any]) -> None:
         if not topics:
+            return
+        if state.get("online") is False and not state.get("switch"):
+            # 纯离线通知：保留 MQTT 上最后一次有效读数，不要写成 off / 空值，
+            # 否则云端一断线，MQTT 温控面板就会误报“已关机”。
             return
 
         def text(value: Any) -> str:
@@ -219,15 +257,44 @@ def mqtt_state_publisher(mqtt_client, topics: dict[str, str]):
 
 
 def platforms_for(entry_data: dict[str, Any]) -> list[Platform]:
-    """热水器建全套实体，其它设备只建云端状态实体."""
+    """热水器建全套实体，其它设备建云端状态 + 档案实体."""
     if entry_data.get(CONF_IS_WATER_HEATER, True):
         return WATER_HEATER_PLATFORMS
     return OTHER_PLATFORMS
 
 
+async def _async_load_device_profiles(hass: HomeAssistant) -> list:
+    """加载设备档案（内置 + 生成 + 用户覆盖），整个集成进程只读一次.
+
+    档案放在 ``hass.data["vanward_profiles"]``，不能塞进 ``hass.data[DOMAIN]``：
+    那里按 entry_id 存条目信息，``set_status`` 服务会遍历它。
+    """
+    cached = hass.data.get(f"{DOMAIN}_profiles")
+    if cached is not None:
+        return cached
+
+    from .device_profile import load_profiles
+
+    custom_dir = hass.config.path("vanward_profiles")
+    profiles = await hass.async_add_executor_job(load_profiles, custom_dir)
+    hass.data[f"{DOMAIN}_profiles"] = profiles
+    _LOGGER.info(
+        "已加载 %s 个设备档案：%s",
+        len(profiles),
+        "、".join(f"{item.id}({item.name})" for item in profiles) or "无",
+    )
+    return profiles
+
+
 async def async_setup(hass: HomeAssistant, config: ConfigType) -> bool:
     """Set up the Vanward Water Heater component."""
     hass.data.setdefault(DOMAIN, {})
+
+    # 档案只是本地 JSON，读失败也不该挡住整个集成
+    try:
+        await _async_load_device_profiles(hass)
+    except Exception:  # noqa: BLE001
+        _LOGGER.exception("加载设备档案失败，本次只启用通用云端状态实体")
 
     if not hass.services.has_service(DOMAIN, SERVICE_SET_STATUS):
         hass.services.async_register(
@@ -259,20 +326,57 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     if not is_water_heater:
         control_mode = CONTROL_MODE_CLOUD
 
+    # 非热水器先匹配档案：命中后各平台按档案字段建实体
+    profile = None
+    if not is_water_heater:
+        try:
+            profiles = await _async_load_device_profiles(hass)
+        except Exception:  # noqa: BLE001 - 档案坏了也要能加载集成
+            _LOGGER.exception("加载设备档案失败，按「仅云端状态」处理")
+            profiles = []
+        from .device_profile import match_profile
+
+        profile = match_profile(entry.data, profiles)
+        if profile is None:
+            _LOGGER.info(
+                "设备 %s（%s %s %s）没有匹配的档案，只建云端状态 / 云端电源实体",
+                entry.data.get(CONF_DEVICE_ID),
+                entry.data.get(CONF_DEVICE_TYPE),
+                entry.data.get(CONF_SERIES),
+                entry.data.get(CONF_MODEL),
+            )
+        else:
+            _LOGGER.info(
+                "设备 %s 命中档案 %s（%s），写数组 %s 项",
+                entry.data.get(CONF_DEVICE_ID),
+                profile.id,
+                profile.name,
+                profile.write_length,
+            )
+
     # 本设备专用的 MQTT 主题（带设备号尾号，多台热水器互不覆盖）
     entry_topics = mqtt_topics(entry.data) if is_water_heater else {}
 
     # MQTT 服务器（第 4 屏填写过才启用）
     mqtt_client = None
-    if entry.data.get(CONF_HOST):
+    mqtt_host = str(entry.data.get(CONF_HOST) or "").strip()
+    if is_water_heater and mqtt_host:
+        try:
+            mqtt_port = int(entry.data.get(CONF_PORT) or 1883)
+        except (TypeError, ValueError):
+            mqtt_port = 1883
+        if not 1 <= mqtt_port <= 65535:
+            _LOGGER.warning("MQTT 端口 %s 不合法，回退 1883", mqtt_port)
+            mqtt_port = 1883
         mqtt_client = MQTTClient(
             hass,
-            entry.data[CONF_HOST],
-            entry.data[CONF_PORT],
-            entry.data.get(CONF_USERNAME, ""),
+            mqtt_host,
+            mqtt_port,
+            str(entry.data.get(CONF_USERNAME, "") or "").strip(),
             entry.data.get(CONF_PASSWORD, ""),
             entry_id=entry.entry_id,
             topics=entry_topics,
+            tls=bool(entry.data.get(CONF_MQTT_TLS)),
         )
         try:
             await hass.async_add_executor_job(mqtt_client.connect)
@@ -284,14 +388,17 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
                 pass
             mqtt_client = None
         if mqtt_client is not None and is_water_heater:
-            await hass.async_add_executor_job(
-                _send_discovery_configs, mqtt_client, entry.data
-            )
+            try:
+                await hass.async_add_executor_job(
+                    _send_discovery_configs, mqtt_client, entry.data
+                )
+            except Exception:  # noqa: BLE001 - 自动发现失败不影响状态 / 控制
+                _LOGGER.exception("发送 MQTT 自动发现配置失败，状态发布继续")
         if mqtt_client is not None:
             _LOGGER.info(
                 "MQTT 已启用：%s:%s",
                 entry.data[CONF_HOST],
-                entry.data[CONF_PORT],
+                entry.data.get(CONF_PORT, 1883),
             )
         else:
             _LOGGER.warning("MQTT 本次未启用，检查 broker 地址与账号")
@@ -305,8 +412,8 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     local_client = None
     if is_water_heater:
         has_local_identity = bool(
-            str(entry.data.get(CONF_DEVICE_IP) or "").strip()
-            or str(entry.data.get(CONF_FID) or "").strip()
+            str(entry.data.get(CONF_FID) or "").strip()
+            or _is_lan_ip(str(entry.data.get(CONF_DEVICE_IP) or "").strip())
         )
         if control_mode == CONTROL_MODE_LOCAL or has_local_identity:
             local_client = VanwardLocalClient(
@@ -314,11 +421,17 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
                 device_ip=str(entry.data.get(CONF_DEVICE_IP) or ""),
                 fid=str(entry.data.get(CONF_FID) or ""),
                 port=UDP_PORT,
-                mqtt_client=mqtt_client,
                 entry_id=entry.entry_id,
-                topics=entry_topics,
             )
-            await hass.async_add_executor_job(local_client.start)
+            try:
+                await hass.async_add_executor_job(local_client.start)
+            except Exception:  # noqa: BLE001 - 本地通道失败不应拖垮云端 / MQTT
+                _LOGGER.exception("启动本地 UDP 通道失败，本次只保留云端 / MQTT")
+            if local_client is not None and not local_client.available:
+                _LOGGER.warning(
+                    "本地 UDP 通道没有启动成功（7799 与临时端口都不可用），"
+                    "实体将显示不可用；检查端口占用后重载集成"
+                )
         else:
             _LOGGER.info(
                 "云端控制且没有热水器 IP / fId，跳过 UDP 通道；"
@@ -374,6 +487,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         "mqtt_topics": entry_topics,
         "is_water_heater": is_water_heater,
         "control_mode": control_mode,
+        "profile": profile,
     }
 
     try:
@@ -385,6 +499,13 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         # 处于 SETUP_ERROR 却还在后台跑、占着 7799 或 MQTT 连接。
         _LOGGER.exception("万和集成平台装载失败，正在回收已启动的资源")
         await _async_release_entry_resources(hass, entry.entry_id)
+        try:
+            # 部分平台可能已经装载成功，一并卸掉，避免留下调用已停止客户端的实体
+            await hass.config_entries.async_unload_platforms(
+                entry, platforms_for(entry.data)
+            )
+        except Exception:  # noqa: BLE001 - 回收失败不掩盖原始装载错误
+            _LOGGER.exception("回收已装载平台失败")
         raise
 
     if ws_client is not None:
@@ -393,13 +514,25 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         except Exception:
             _LOGGER.exception("云端 websocket 启动失败，正在回收已启动的资源")
             await _async_release_entry_resources(hass, entry.entry_id)
+            try:
+                await hass.config_entries.async_unload_platforms(
+                    entry, platforms_for(entry.data)
+                )
+            except Exception:  # noqa: BLE001 - 回收失败不掩盖原始启动错误
+                _LOGGER.exception("回收已装载平台失败")
             raise
 
     _LOGGER.info(
         "万和集成已启动：%s｜%s｜%s",
         entry.title,
         "本地控制（UDP 7799）" if control_mode == CONTROL_MODE_LOCAL else "云端控制",
-        "热水器" if is_water_heater else "其它设备（仅云端状态展示）",
+        "热水器"
+        if is_water_heater
+        else (
+            f"其它设备（档案 {profile.id}）"
+            if profile is not None
+            else "其它设备（仅云端状态展示）"
+        ),
     )
     return True
 
@@ -453,6 +586,9 @@ async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
 
     if unload_ok:
         await _async_release_entry_resources(hass, entry.entry_id)
+        # 条目重载 / 移除时丢掉档案缓存，用户改完 vanward_profiles/*.json
+        # 后「重载集成」就能生效，不必重启整个 Home Assistant。
+        hass.data.pop(f"{DOMAIN}_profiles", None)
 
     return unload_ok
 
@@ -495,9 +631,13 @@ def _send_discovery_configs(mqtt_client, entry_data: dict[str, Any] | None = Non
         "mode_state_topic": topics["mode_state"],
         "unique_id": f"wh100_{tail}",
         "device": device_info,
-        "state_off": "OFF",
-        "payload_off": "OFF",
-        "min_temp": 30,
+        # 状态发布器发的是小写 heat / off，这里必须与 payload 完全一致；
+        # 之前写成 "OFF" 会让 MQTT 温控面板的模式回读变成未知。
+        "payload_off": "off",
+        "payload_on": "heat",
+        "min_temp": 35
+        if str(entry_data.get(CONF_CONTROL_MODE) or "") == CONTROL_MODE_LOCAL
+        else 30,
         "max_temp": 48,
         "step": 1,
         "initial": 42,
@@ -527,7 +667,7 @@ def _send_discovery_configs(mqtt_client, entry_data: dict[str, Any] | None = Non
         ("jswd", "进水温度", "°C", "temperature"),
         ("dqsw", "当前水温", "°C", "temperature"),
         ("xhzt", "巡航状态", None, None),
-        ("sscs", "实时产水", "L", "water"),
+        ("sscs", "实时水流量", "L/min", "volume_flow_rate"),
         ("zhsl", "总耗水量", "m³", "water"),
         ("sshq", "实时耗气", "m³", "gas"),
         ("zhql", "总耗气量", "m³", "gas"),

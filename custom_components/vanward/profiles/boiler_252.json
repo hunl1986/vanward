@@ -1,0 +1,188 @@
+{
+  "id": "boiler_252",
+  "name": "壁挂炉（252 系列）",
+  "types": ["壁挂炉"],
+  "note": "写 15 项，来自 APK 壁挂炉控制组件的 copyOb.Status[...] 赋值；回读下标来自 pN_ 字段绑定（p12_BathSetTemp、p14_HeatSetTemp、p17_HeatMode…）。",
+  "write_map": [1, 12, 14, 0, 17, 5, 26, null, null, null, 29, 30, 31, 35, 36],
+  "fields": [
+    {
+      "key": "power",
+      "name": "电源",
+      "platform": "switch",
+      "write": 0,
+      "read": 1,
+      "on_value": 1,
+      "off_value": 0,
+      "icon": "mdi:power"
+    },
+    {
+      "key": "bath_set_temp",
+      "name": "卫浴设定温度",
+      "platform": "number",
+      "write": 1,
+      "read": 12,
+      "min": 30,
+      "max": 60,
+      "step": 1,
+      "unit": "°C",
+      "device_class": "temperature",
+      "icon": "mdi:shower-head"
+    },
+    {
+      "key": "heat_set_temp",
+      "name": "采暖设定温度",
+      "platform": "number",
+      "write": 2,
+      "read": 14,
+      "min": 30,
+      "max": 80,
+      "step": 1,
+      "unit": "°C",
+      "device_class": "temperature",
+      "icon": "mdi:radiator"
+    },
+    {
+      "key": "heat_mode",
+      "name": "采暖模式",
+      "platform": "select",
+      "write": 4,
+      "read": 17,
+      "icon": "mdi:radiator",
+      "options": {
+        "普通": 0,
+        "夜间": 1,
+        "外出": 2,
+        "自动": 3,
+        "AI节能": 7
+      }
+    },
+    {
+      "key": "bath_mode",
+      "name": "卫浴模式",
+      "platform": "select",
+      "write": 5,
+      "read": 5,
+      "icon": "mdi:shower",
+      "options": {
+        "沐浴": 0,
+        "舒适": 1,
+        "适中": 2,
+        "偏高": 3,
+        "偏低": 4
+      }
+    },
+    {
+      "key": "season",
+      "name": "季节模式",
+      "platform": "select",
+      "write": 6,
+      "read": 26,
+      "icon": "mdi:weather-sunny",
+      "options": {
+        "夏季": 0,
+        "冬季": 1
+      }
+    },
+    {
+      "key": "zero_cold_mode",
+      "name": "零冷水模式",
+      "platform": "select",
+      "write": 13,
+      "read": 35,
+      "icon": "mdi:water-sync",
+      "options": {
+        "关闭": 0,
+        "全天候": 1,
+        "点动": 2
+      }
+    },
+    {
+      "key": "zero_cold_temp",
+      "name": "零冷水保温温度",
+      "platform": "number",
+      "write": 14,
+      "read": 36,
+      "min": 30,
+      "max": 43,
+      "step": 1,
+      "unit": "°C",
+      "device_class": "temperature",
+      "icon": "mdi:thermometer-plus"
+    },
+    {
+      "key": "error_code",
+      "name": "故障码",
+      "platform": "sensor",
+      "read": 0,
+      "icon": "mdi:alert-circle-outline"
+    },
+    {
+      "key": "bath_temp",
+      "name": "卫浴当前温度",
+      "platform": "sensor",
+      "read": 13,
+      "unit": "°C",
+      "device_class": "temperature",
+      "state_class": "measurement"
+    },
+    {
+      "key": "heat_temp",
+      "name": "采暖当前温度",
+      "platform": "sensor",
+      "read": 15,
+      "unit": "°C",
+      "device_class": "temperature",
+      "state_class": "measurement"
+    },
+    {
+      "key": "outdoor_temp",
+      "name": "室外温度",
+      "platform": "sensor",
+      "read": 16,
+      "unit": "°C",
+      "device_class": "temperature",
+      "state_class": "measurement"
+    },
+    {
+      "key": "room_temp",
+      "name": "室内温度",
+      "platform": "sensor",
+      "read": 18,
+      "unit": "°C",
+      "device_class": "temperature",
+      "state_class": "measurement"
+    },
+    {
+      "key": "water_pressure",
+      "name": "水压",
+      "platform": "sensor",
+      "read": 11,
+      "scale": 0.1,
+      "precision": 1,
+      "unit": "bar",
+      "device_class": "pressure",
+      "state_class": "measurement",
+      "enabled_default": false
+    },
+    {
+      "key": "real_time_gas",
+      "name": "实时耗气",
+      "platform": "sensor",
+      "read": 20,
+      "scale": 0.1,
+      "precision": 2,
+      "unit": "m³/h",
+      "state_class": "measurement"
+    },
+    {
+      "key": "total_gas",
+      "name": "总耗气量",
+      "platform": "sensor",
+      "read": 21,
+      "scale": 0.1,
+      "precision": 2,
+      "unit": "m³",
+      "state_class": "total_increasing"
+    }
+  ]
+}

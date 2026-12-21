@@ -92,7 +92,6 @@ class VanwardWaterHeaterClimate(ClimateEntity):
         self._attr_min_temp = 35 if self._local_mode else 30
         self._attr_max_temp = 48
         self._target_temp = 42 if self._local_mode else 42
-        self._state_seen = False
 
     async def async_added_to_hass(self) -> None:
         """Run when entity about to be added."""
@@ -132,8 +131,10 @@ class VanwardWaterHeaterClimate(ClimateEntity):
         if self._local_mode:
             return self.local_client is not None and self.local_client.available
         if self.ws_client is not None:
-            return self.ws_client.connected
-        return self._state_seen
+            return self.ws_client.available
+        # 老配置没有 ws：只要还有旧的 HTTP 指令客户端，就保持可操作；
+        # 状态未知由按钮 / 模式逻辑自行判断。
+        return self.cloud_client is not None
 
     @property
     def hvac_mode(self) -> HVACMode:
@@ -168,6 +169,24 @@ class VanwardWaterHeaterClimate(ClimateEntity):
 
     def _apply_hvac_mode(self, hvac_mode: HVACMode) -> None:
         """更新状态并按当前控制通道下发开关指令."""
+        if hvac_mode not in (HVACMode.OFF, HVACMode.HEAT):
+            _LOGGER.warning("热水器不支持模式 %s，已忽略", hvac_mode)
+            return
+        if self._local_mode and (
+            self.local_client is None or not self.local_client.available
+        ):
+            _LOGGER.warning("本地通道不可用，开关指令未下发")
+            return
+        if (
+            not self._local_mode
+            and self.ws_client is not None
+            and not self.ws_client.available
+        ):
+            _LOGGER.warning("云端通道尚未登录成功，开关指令未下发")
+            return
+        if not self._local_mode and self.ws_client is None and self.cloud_client is None:
+            _LOGGER.warning("没有可用的云端通道，开关指令未下发")
+            return
         self._hvac_mode = hvac_mode
         # 同步给共享状态，温度快捷按钮据此判断是否允许调温
         self.state_store.set_power(hvac_mode == HVACMode.HEAT)
@@ -180,6 +199,21 @@ class VanwardWaterHeaterClimate(ClimateEntity):
     def _apply_temperature(self, temperature: Any) -> None:
         """更新状态并按当前控制通道下发温度指令."""
         if temperature is None:
+            return
+        if self._local_mode and (
+            self.local_client is None or not self.local_client.available
+        ):
+            _LOGGER.warning("本地通道不可用，温度指令未下发")
+            return
+        if (
+            not self._local_mode
+            and self.ws_client is not None
+            and not self.ws_client.available
+        ):
+            _LOGGER.warning("云端通道尚未登录成功，温度指令未下发")
+            return
+        if not self._local_mode and self.ws_client is None and self.cloud_client is None:
+            _LOGGER.warning("没有可用的云端通道，温度指令未下发")
             return
 
         try:
@@ -208,10 +242,11 @@ class VanwardWaterHeaterClimate(ClimateEntity):
             return
         if self.ws_client is not None:
             await self.ws_client.async_set_power(on)
-        elif on:
-            self.cloud_client.send_turn_on()
-        else:
-            self.cloud_client.send_turn_off()
+        elif self.cloud_client is not None:
+            if on:
+                self.cloud_client.send_turn_on()
+            else:
+                self.cloud_client.send_turn_off()
 
     async def _async_send_temperature(self, temperature: int) -> None:
         """调温：本地走 UDP 短数组，云端走 ws 写状态."""
@@ -221,14 +256,13 @@ class VanwardWaterHeaterClimate(ClimateEntity):
             return
         if self.ws_client is not None:
             await self.ws_client.async_set_temperature(temperature)
-        else:
+        elif self.cloud_client is not None:
             self.cloud_client.send_temperature(temperature)
 
     @callback
     def _handle_state_update(self, state: dict) -> None:
         """Handle state update from ws / UDP."""
         changed = False
-        self._state_seen = True
 
         if "switch" in state:
             if state["switch"] == "打开" and self._hvac_mode != HVACMode.HEAT:
@@ -264,13 +298,14 @@ class VanwardWaterHeaterClimate(ClimateEntity):
         """Handle MQTT command messages（只认本设备的命令主题）."""
         topic = command.get("topic", "")
         payload = str(command.get("payload", "")).strip()
+        mode_payload = payload.lower()
         mode_topic = self._topics.get("mode_cmd")
         temp_topic = self._topics.get("temp_cmd")
 
         if mode_topic and topic == mode_topic:
-            if payload == "heat" and self._hvac_mode != HVACMode.HEAT:
+            if mode_payload == "heat" and self._hvac_mode != HVACMode.HEAT:
                 self._apply_hvac_mode(HVACMode.HEAT)
-            elif payload == "off" and self._hvac_mode != HVACMode.OFF:
+            elif mode_payload == "off" and self._hvac_mode != HVACMode.OFF:
                 self._apply_hvac_mode(HVACMode.OFF)
         elif temp_topic and topic == temp_topic:
             try:

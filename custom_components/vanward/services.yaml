@@ -7,7 +7,7 @@ set_status:
   fields:
     entry_id:
       name: 配置条目
-      description: 只对某台设备下发时填它的 entry_id；留空且不填 device_id 时只对非热水器设备生效（热水器请用 climate 实体）。
+      description: 只对某台非热水器下发时填它的 entry_id；填热水器会被拒绝（热水器请用 climate 实体 / 按钮），留空且不填 device_id 时只对非热水器设备生效。
       example: 01J8XYZABCDEF
     device_id:
       name: 万和设备号

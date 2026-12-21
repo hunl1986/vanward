@@ -1,7 +1,10 @@
-"""Select platform: 卫浴模式（普通 / 浴缸 / 洗漱 / 儿童浴 / 冷热浴）.
+"""Select platform: 卫浴模式（热水器）/ 烟机模式与风速 / 档案下拉.
 
 模式码来自 33717 实测：1 普通 / 3 浴缸 / 17 洗漱 / 24 儿童浴 / 27 冷热浴。
 切换后固件会自动套用预设的设定温度与巡航保温温度，集成只如实回读。
+
+非热水器命中档案时（例如壁挂炉的采暖模式 / 卫浴模式 / 季节），
+下拉项由档案 JSON 的 ``options`` 决定，不再写死在代码里。
 """
 from __future__ import annotations
 
@@ -27,6 +30,7 @@ from .const import (
     is_range_hood,
 )
 from .mqtt_client import signal_connection_update, signal_state_update
+from .profile_entities import ProfileSelect
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -42,13 +46,23 @@ async def async_setup_entry(
     data = hass.data[DOMAIN][entry.entry_id]
     entry_data = data["entry_data"]
     if not bool(entry_data.get(CONF_IS_WATER_HEATER, True)):
-        if is_range_hood(entry_data):
-            async_add_entities(
+        entities = []
+        profile = data.get("profile")
+        if profile is not None:
+            entities.extend(
+                ProfileSelect(hass, data, entry.entry_id, profile, item)
+                for item in profile.fields_for("select")
+                if item.options
+            )
+        if is_range_hood(entry_data) and profile is None:
+            entities.extend(
                 [
                     VanwardRangeHoodModeSelect(hass, data, entry.entry_id),
                     VanwardRangeHoodSpeedSelect(hass, data, entry.entry_id),
                 ]
             )
+        if entities:
+            async_add_entities(entities)
         return
     async_add_entities(
         [
@@ -93,8 +107,8 @@ class VanwardBathModeSelect(SelectEntity):
         if self._local_mode:
             return self.local_client is not None and self.local_client.available
         if self.ws_client is not None:
-            return self.ws_client.connected
-        return True
+            return self.ws_client.available
+        return False
 
     async def async_added_to_hass(self) -> None:
         """Subscribe to state updates."""
@@ -119,14 +133,20 @@ class VanwardBathModeSelect(SelectEntity):
 
     @callback
     def _handle_state_update(self, state: dict) -> None:
-        """更新当前模式（未知码时清空选择）."""
+        """更新当前模式；回读未知 / 无效时清空，避免显示过期档位."""
+        if "bath_mode" not in state:
+            return
         name = state.get("bath_mode")
         if name in BATH_MODES.values():
             if self._attr_current_option != name:
                 self._attr_current_option = name
                 self.async_write_ha_state()
-        elif name is not None:
+            return
+        if name is not None:
             _LOGGER.debug("卫浴模式码不在已知范围：%s", name)
+        if self._attr_current_option is not None:
+            self._attr_current_option = None
+            self.async_write_ha_state()
 
     async def async_select_option(self, option: str) -> None:
         """切换模式并下发."""
@@ -135,10 +155,18 @@ class VanwardBathModeSelect(SelectEntity):
             _LOGGER.warning("未知卫浴模式：%s", option)
             return
         if self._local_mode:
-            if self.local_client is not None:
-                await self.local_client.async_set_bath_mode(code)
+            if self.local_client is None:
+                _LOGGER.warning("本地通道未启动，卫浴模式未下发")
+                return
+            ok = await self.local_client.async_set_bath_mode(code)
         elif self.ws_client is not None:
-            await self.ws_client.async_set_bath_mode(code)
+            ok = await self.ws_client.async_set_bath_mode(code)
+        else:
+            _LOGGER.warning("云端未连接，卫浴模式未下发")
+            return
+        if not ok:
+            _LOGGER.warning("切换卫浴模式失败：设备未连接或还没收到状态")
+            return
         _LOGGER.info("切换卫浴模式：%s（%s）", option, "本地" if self._local_mode else "云端")
 
 
@@ -160,7 +188,7 @@ class _VanwardRangeHoodSelectBase(SelectEntity):
     @property
     def available(self) -> bool:
         """云端连接断开时置为不可用."""
-        return self.ws_client is not None and self.ws_client.connected
+        return self.ws_client is not None and self.ws_client.available
 
     async def async_added_to_hass(self) -> None:
         """Subscribe to state updates."""
@@ -214,10 +242,10 @@ class VanwardRangeHoodModeSelect(_VanwardRangeHoodSelectBase):
 
     @callback
     def _handle_state_update(self, state: dict) -> None:
-        """按回读下标刷新模式."""
+        """按回读下标刷新模式；未知值清空，避免显示过期档位."""
         code = self._raw_value(state)
         name = RANGE_HOOD_MODES.get(code)
-        if name and name != self._attr_current_option:
+        if name != self._attr_current_option:
             self._attr_current_option = name
             self.async_write_ha_state()
 
@@ -249,10 +277,10 @@ class VanwardRangeHoodSpeedSelect(_VanwardRangeHoodSelectBase):
 
     @callback
     def _handle_state_update(self, state: dict) -> None:
-        """按回读下标刷新风速."""
+        """按回读下标刷新风速；未知值清空，避免显示过期档位."""
         level = self._raw_value(state)
         name = f"{level}档" if level and 1 <= level <= 6 else None
-        if name and name != self._attr_current_option:
+        if name != self._attr_current_option:
             self._attr_current_option = name
             self.async_write_ha_state()
 

@@ -1,0 +1,35 @@
+{
+  "id": "purifier_483",
+  "name": "净水器（483 系列）",
+  "types": ["净水器", "净水机"],
+  "note": "写 2 项 [1,4]：0 电源、1 冲洗（置 1 触发一次，设备完成后自行复位）。",
+  "write_map": [1, 4],
+  "fields": [
+    {
+      "key": "power",
+      "name": "电源",
+      "platform": "switch",
+      "write": 0,
+      "read": 1,
+      "on_value": 1,
+      "off_value": 0,
+      "icon": "mdi:power"
+    },
+    {
+      "key": "flush",
+      "name": "冲洗",
+      "platform": "button",
+      "write": 1,
+      "read": 4,
+      "press_value": 1,
+      "icon": "mdi:water-sync"
+    },
+    {
+      "key": "error_code",
+      "name": "故障码",
+      "platform": "sensor",
+      "read": 0,
+      "icon": "mdi:alert-circle-outline"
+    }
+  ]
+}

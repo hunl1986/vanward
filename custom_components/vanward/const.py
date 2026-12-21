@@ -10,6 +10,13 @@ DOMAIN: Final = "vanward"
 LOGIN_URL: Final = "https://rubyapi.vanward.com/api/user/login"
 # token 续期（ws 连上之后旧 token 失效，重连前用它换新 token）
 AUTO_LOGIN_URL: Final = "https://rubyapi.vanward.com/api/user/autoLogin"
+# HTTP 整包控制：App 原样提交 uuid / token / deviceId / command=Status 数组，
+# 无签名、无额外字段；档案设备的控制优先走这里，失败再回退 websocket。
+SEND_CMD_URL: Final = "https://rubyapi.vanward.com/api/user/sendCtrlCommandToDevice"
+# 控制页接口：返回该产品的 H5 控制页地址（档案生成器用）
+CTRL_PAGE_URL: Final = "https://rubyapi.vanward.com/api/user/getProductCtrlPage"
+# 账号下已绑定设备（HTTP 版，档案生成器用；运行时不依赖它）
+BIND_DEVICES_URL: Final = "https://rubyapi.vanward.com/api/user/getUserBindDevices"
 # websocket 设备通道（域名由登录响应的 Domain 字段给出）
 WS_PORT: Final = 2301
 WS_PATH: Final = "/ws"
@@ -39,6 +46,8 @@ CONF_MODEL: Final = "model"
 CONF_SERIES: Final = "series"
 CONF_SW_VERSION: Final = "sw_version"
 CONF_DEVICE_TYPE: Final = "device_type"
+# 产品编号（档案生成器用它换控制页地址，运行时只做诊断）
+CONF_PRODUCT_ID: Final = "product_id"
 # 设备是否热水器（非热水器只做云端状态展示）
 CONF_IS_WATER_HEATER: Final = "is_water_heater"
 
@@ -50,6 +59,8 @@ CONTROL_MODE_LOCAL: Final = "local"
 # 本地控制需要热水器 IP；fId 可留空，运行时从广播里自动学到
 CONF_DEVICE_IP: Final = "device_ip"
 CONF_FID: Final = "fid"
+# 配置页可选：已有 IP 时默认复用，勾选后才重新探测
+CONF_REPROBE: Final = "reprobe"
 
 # 非热水器的云端控制：电源在状态数组里的下标与开 / 关值（可在「配置」里改）
 CONF_POWER_INDEX: Final = "power_index"
@@ -60,6 +71,9 @@ DEFAULT_POWER_ON_VALUE: Final = 1
 DEFAULT_POWER_OFF_VALUE: Final = 0
 # 通用云端写状态服务名
 SERVICE_SET_STATUS: Final = "set_status"
+
+# MQTT 是否启用 TLS（远程 broker 建议开启，默认 8883 端口）
+CONF_MQTT_TLS: Final = "mqtt_tls"
 
 # 旧版（voiceControl 签名）配置字段，仅用于兼容老配置条目
 CONF_USER_ID: Final = "user_id"
@@ -95,17 +109,6 @@ TOPIC_MODE_CMD: Final = "homeassistant/climate/wanghe_heat/set"
 TOPIC_SWITCH_38: Final = "homeassistant/switch/wanghe_switch_38/set"
 TOPIC_SWITCH_42: Final = "homeassistant/switch/wanghe_switch_42/set"
 
-# 旧版传感器状态主题（仅用于清理）
-TOPIC_SENSOR_KGZT: Final = "homeassistant/sensor/wanghe_sensor_kgzt/state"
-TOPIC_SENSOR_SDWD: Final = "homeassistant/sensor/wanghe_sensor_sdwd/state"
-TOPIC_SENSOR_JSWD: Final = "homeassistant/sensor/wanghe_sensor_jswd/state"
-TOPIC_SENSOR_DQSW: Final = "homeassistant/sensor/wanghe_sensor_dqsw/state"
-TOPIC_SENSOR_XHZT: Final = "homeassistant/sensor/wanghe_sensor_xhzt/state"
-TOPIC_SENSOR_SSCS: Final = "homeassistant/sensor/wanghe_sensor_sscs/state"
-TOPIC_SENSOR_ZHSL: Final = "homeassistant/sensor/wanghe_sensor_zhsl/state"
-TOPIC_SENSOR_SSHQ: Final = "homeassistant/sensor/wanghe_sensor_sshq/state"
-TOPIC_SENSOR_ZHQL: Final = "homeassistant/sensor/wanghe_sensor_zhql/state"
-
 # ---------------------------------------------------------------- 按设备区分的 MQTT 主题
 # 多台热水器同时开 MQTT 时，主题必须带设备号尾号，否则会写到同一组主题互相覆盖。
 MQTT_SENSOR_KEYS: Final = (
@@ -127,7 +130,7 @@ MQTT_SENSOR_NAMES: Final = {
     "jswd": "进水温度",
     "dqsw": "当前水温",
     "xhzt": "巡航状态",
-    "sscs": "实时产水",
+    "sscs": "实时水流量",
     "zhsl": "总耗水量",
     "sshq": "实时耗气",
     "zhql": "总耗气量",
@@ -176,3 +179,11 @@ def mqtt_topics(entry_data: dict) -> dict[str, str]:
             f"homeassistant/sensor/wanghe_sensor_{key}_{tail}/state"
         )
     return topics
+
+
+def mask_mobile(mobile: str) -> str:
+    """日志里隐藏手机号中间四位，避免把账号隐私写进 HA 日志."""
+    text = str(mobile or "").strip()
+    if len(text) >= 7:
+        return f"{text[:3]}****{text[-4:]}"
+    return "***" if text else "未知账号"

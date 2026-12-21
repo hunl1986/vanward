@@ -103,7 +103,12 @@ def decode_frame(raw: bytes) -> tuple[int, int, dict[str, Any]]:
     body = raw
     if len(raw) >= 6:
         head_kind, flag, head_token, length = FRAME_HEADER.unpack(raw[:6])
-        if head_kind in _KNOWN_KINDS and flag in (0x00, FRAME_FLAG) and 6 + length <= len(raw) + 2:
+        if (
+            head_kind in _KNOWN_KINDS
+            and flag in (0x00, FRAME_FLAG)
+            and length > 0
+            and 6 + length <= len(raw)
+        ):
             kind, token, body = head_kind, head_token, raw[6:6 + length]
 
     text = body.decode("utf-8", errors="ignore").strip()
@@ -121,12 +126,30 @@ def decode_frame(raw: bytes) -> tuple[int, int, dict[str, Any]]:
 
 
 def status_list(payload: dict[str, Any]) -> list[int]:
-    """取出负载里的 Status 数组并统一转成 int 列表."""
+    """取出负载里的 Status 数组并统一转成 int 列表（兼容 JSON / 逗号串）."""
     status = payload.get("Status")
-    if not isinstance(status, list):
+    if isinstance(status, (list, tuple)):
+        items = status
+    elif isinstance(status, str):
+        text = status.strip()
+        if not text:
+            return []
+        try:
+            parsed = json.loads(text)
+        except ValueError:
+            parsed = None
+        if isinstance(parsed, list):
+            items = parsed
+        else:
+            items = [
+                part
+                for part in text.replace(";", ",").replace(" ", ",").split(",")
+                if part.strip()
+            ]
+    else:
         return []
     result: list[int] = []
-    for value in status:
+    for value in items:
         try:
             result.append(int(float(value)))
         except (TypeError, ValueError, OverflowError):
@@ -227,67 +250,21 @@ def broadcast_address(ip: str) -> str:
 
 # ---------------------------------------------------------------- 发现
 
-def _open_socket(bind_port: int = UDP_PORT, reuse_port: bool = True) -> socket.socket:
+def _open_socket(bind_port: int = UDP_PORT) -> socket.socket:
     """打开可收发广播的 UDP socket（端口占用时抛 OSError）.
 
-    ``reuse_port=False`` 用于常驻客户端：多个条目同时绑 7799 会让内核把广播
-    分给错误的 socket（多台热水器互相丢包），所以只有一条实例能独占 7799，
-    其余实例改绑临时端口、用单播查询工作。
+    常驻客户端与发现都独占端口：多个 socket 共享 7799 会让内核把广播
+    分给错误的 socket（多台热水器互相丢包）。端口被占用时调用方
+    改绑临时端口，用单播 / 广播查询工作。
     """
     sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     sock.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
-    if reuse_port:
-        # 只有发现/扫描才共享端口；常驻客户端必须独占 7799，
-        # 否则多个条目会同时收到广播，内核把包分给错误的那一台。
-        sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        if hasattr(socket, "SO_REUSEPORT"):
-            try:
-                sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEPORT, 1)
-            except OSError:
-                pass
     try:
         sock.bind(("0.0.0.0", bind_port))
     except OSError:
         sock.close()
         raise
     return sock
-
-
-def scan_broadcasts(timeout: float = 6.0, port: int = UDP_PORT) -> list[dict[str, Any]]:
-    """监听 7799 广播，返回发现的设备（IP + fId + 状态），按 IP 去重.
-
-    阻塞函数，调用方要放进 executor 里跑。端口被其它进程独占时返回空列表。
-    """
-    found: dict[str, dict[str, Any]] = {}
-    try:
-        sock = _open_socket(port)
-    except OSError as err:
-        _LOGGER.warning("监听 UDP %s 失败（可能已被占用）：%s", port, err)
-        return []
-    try:
-        sock.settimeout(0.5)
-        deadline = time.time() + timeout
-        while time.time() < deadline:
-            try:
-                data, addr = sock.recvfrom(4096)
-            except socket.timeout:
-                continue
-            except OSError:
-                break
-            kind, _token, payload = decode_frame(data)
-            status = status_list(payload)
-            fid = str(payload.get("fId") or "").strip()
-            if not fid and not status:
-                continue
-            found[addr[0]] = {
-                "ip": addr[0],
-                "fid": fid,
-                "status": status,
-                "kind": kind,
-            }
-    finally:
-        sock.close()
-    return list(found.values())
 
 
 def _query_frame() -> bytes:
@@ -301,6 +278,10 @@ def _remember(found: dict[str, dict[str, Any]], data: bytes, addr: tuple[str, in
     status = status_list(payload)
     fid = str(payload.get("fId") or "").strip()
     if not fid and not status:
+        return
+    # 只带 9 项控制数组、没有 fId 的报文通常是别的客户端下发的回执，
+    # 不能当成一台新热水器列出来。
+    if not fid and len(status) < IDX_CRUISE + 1:
         return
     found[addr[0]] = {
         "ip": addr[0],
@@ -348,9 +329,11 @@ def probe_device(ip: str, timeout: float = 3.0, port: int = UDP_PORT) -> dict[st
                 # 探测指定 IP 时，别被局域网里另一台热水器的广播冒充
                 continue
             kind, _token, payload = decode_frame(data)
+            if not isinstance(payload, dict):
+                continue
             status = status_list(payload)
             fid = str(payload.get("fId") or "").strip()
-            if fid or status:
+            if fid or len(status) >= IDX_CRUISE + 1:
                 result.update(
                     online=True,
                     fid=fid,
@@ -373,7 +356,8 @@ def discover_devices(
 
     比单纯等广播更可靠：向 255.255.255.255 和 ``ip_hint`` 每隔约 1.2 秒发一次
     0x00 查询（设备会直接应答，不用等它自己广播），同时收所有 7799 报文。
-    端口被占用（已有一台设备在用本地通道）时退回临时端口单播探测 ``ip_hint``。
+    端口被占用（已有一台设备在用本地通道）时改绑临时端口，继续用广播 / 单播
+    查询，设备会把应答发回源端口，因此仍能发现其它热水器。
     阻塞函数，调用方放进 executor 里跑。
     """
     found: dict[str, dict[str, Any]] = {}
@@ -383,9 +367,16 @@ def discover_devices(
 
     sock: socket.socket | None = None
     try:
+        # 发现也尽量独占 7799 收广播；端口已被常驻客户端占用时，
+        # 改绑临时端口继续广播查询——设备会把应答发回源端口，
+        # 这样不会去抢运行中客户端的广播包，也仍然能发现其它热水器。
         sock = _open_socket(port)
-    except OSError as err:
-        _LOGGER.warning("监听 UDP %s 失败（可能已被占用）：%s", port, err)
+    except OSError:
+        try:
+            sock = _open_socket(0)
+            _LOGGER.info("UDP %s 已被占用，本次发现改用临时端口广播查询", port)
+        except OSError as err:
+            _LOGGER.warning("监听 UDP %s 失败（可能已被占用）：%s", port, err)
 
     if sock is not None:
         try:
@@ -411,8 +402,10 @@ def discover_devices(
         finally:
             sock.close()
 
-    # 端口被占用、或者指定的 IP 还没出现：再用临时端口探一次这个 IP
-    if ip_hint and ip_hint not in found:
+    # 端口被占用、或者指定的 IP 还没出现：再用临时端口探一次这个 IP。
+    # found 以 fId 为键，不能直接 ``ip_hint not in found``，否则同一台会重复。
+    known_ips = {str(item.get("ip") or "") for item in found.values()}
+    if ip_hint and ip_hint not in known_ips:
         probe = probe_device(ip_hint, timeout=min(3.0, timeout), port=port)
         if probe.get("online"):
             found[ip_hint] = {
@@ -436,20 +429,14 @@ class VanwardLocalClient:
         device_ip: str = "",
         fid: str = "",
         port: int = UDP_PORT,
-        mqtt_client=None,
-        mqtt_publisher=None,
         entry_id: str = "",
-        topics: dict[str, str] | None = None,
     ) -> None:
         """初始化."""
         self.hass = hass
         self.device_ip = str(device_ip or "").strip()
         self.fid = str(fid or "").strip()
         self.port = port
-        self.mqtt_client = mqtt_client
-        self._mqtt_publisher = mqtt_publisher
         self.entry_id = str(entry_id or "")
-        self.topics = dict(topics or {})
         self._broadcast_socket = False
 
         self.status: list[int] | None = None
@@ -459,7 +446,8 @@ class VanwardLocalClient:
         self._running = False
         self._token = 0
         self._send_lock = threading.Lock()
-        self._last_dispatched: dict[str, Any] | None = None
+        self._offline_notified = False
+        self._started_at = 0.0
 
     # -------------------------------------------------------------- 生命周期
 
@@ -473,7 +461,12 @@ class VanwardLocalClient:
         if not self._running or self._sock is None:
             return False
         if not self.last_seen:
-            return True
+            # 刚启动时给设备一个广播周期；超过离线阈值仍一帧都没收到，
+            # 说明 IP / 端口配置有问题，不能一直显示为可用。
+            return bool(
+                self._started_at
+                and (time.time() - self._started_at) < LOCAL_OFFLINE_TIMEOUT
+            )
         return (time.time() - self.last_seen) < LOCAL_OFFLINE_TIMEOUT
 
     @property
@@ -490,11 +483,11 @@ class VanwardLocalClient:
         if self._running:
             return
         try:
-            self._sock = _open_socket(self.port, reuse_port=False)
+            self._sock = _open_socket(self.port)
             self._broadcast_socket = True
         except OSError as err:
             try:
-                self._sock = _open_socket(0, reuse_port=False)
+                self._sock = _open_socket(0)
             except OSError as inner:
                 _LOGGER.error("本地通道启动失败：%s（%s）", err, inner)
                 return
@@ -507,8 +500,19 @@ class VanwardLocalClient:
             )
         self._sock.settimeout(1.0)
         self._running = True
+        self._started_at = time.time()
+        self._offline_notified = False
         self._thread = threading.Thread(target=self._listen_loop, daemon=True)
-        self._thread.start()
+        try:
+            self._thread.start()
+        except Exception:
+            # 线程起不来就回滚，避免留下「显示可用但没人收包」的僵尸通道
+            self._running = False
+            self._thread = None
+            sock, self._sock = self._sock, None
+            if sock is not None:
+                sock.close()
+            raise
         _LOGGER.info(
             "本地通道已启动：%s（设备 %s，fId %s）",
             "监听 0.0.0.0:%s" % self.port if self._broadcast_socket else "临时端口轮询",
@@ -533,15 +537,39 @@ class VanwardLocalClient:
     def _listen_loop(self) -> None:
         """收包主循环（后台线程），期间主动补查询."""
         next_poll = 0.0
+        sock = self._sock
         try:
-            while self._running and self._sock is not None:
+            while self._running and sock is not None:
                 now = time.time()
                 stale = (not self.last_seen) or (now - self.last_seen) >= LOCAL_POLL_INTERVAL
                 if stale and now >= next_poll:
                     self._send_frame(FRAME_QUERY, {"fId": self.fid, "Status": []})
+                    # 已记住 fId、但原 IP 超过离线阈值没应答时，再补一次广播查询：
+                    # 设备 DHCP 换 IP 后，单播旧 IP 永远收不到；广播应答会被
+                    # _handle_datagram 按 fId 认领并自动更新新 IP。
+                    if (
+                        (self.fid or self.device_ip)
+                        and now - max(self.last_seen, self._started_at)
+                        >= LOCAL_OFFLINE_TIMEOUT
+                    ):
+                        self._send_frame(
+                            FRAME_QUERY,
+                            {"fId": self.fid, "Status": []},
+                            target=("255.255.255.255", self.port),
+                        )
                     next_poll = now + LOCAL_POLL_INTERVAL
+                # 超过 60 秒没有任何应答：主动通知实体重算 available，
+                # 否则 should_poll=False 的实体不会自己从「在线」变成「离线」。
+                if (
+                    self._started_at
+                    and now - max(self.last_seen, self._started_at)
+                    >= LOCAL_OFFLINE_TIMEOUT
+                    and not self._offline_notified
+                ):
+                    self._offline_notified = True
+                    self._dispatch_connection()
                 try:
-                    data, addr = self._sock.recvfrom(4096)
+                    data, addr = sock.recvfrom(4096)
                 except socket.timeout:
                     continue
                 except OSError:
@@ -557,26 +585,35 @@ class VanwardLocalClient:
     def _handle_datagram(self, data: bytes, addr: tuple[str, int]) -> None:
         """解析一帧：认领设备 -> 更新状态 -> 推给实体."""
         kind, _token, payload = decode_frame(data)
+        if not isinstance(payload, dict):
+            return
         status = status_list(payload)
         fid = str(payload.get("fId") or "").strip()
         if not status:
             return
+        # 9 项短控制帧 / 回执也会带 Status，不能把它当成长状态写进缓存，
+        # 否则下一次组控制帧时会用错数组、甚至把设备状态改坏。
+        if len(status) < IDX_CRUISE + 1:
+            _LOGGER.debug(
+                "忽略长度 %s 的非状态数组（来自 %s）", len(status), addr[0]
+            )
+            return
 
-        # 设备认领规则：知道 fId 就按 fId 匹配；不知道就按配置的 IP（云端模式）或首个广播认领
+        # 设备认领规则：知道 fId 就按 fId 匹配；不知道就按配置的 IP 或首个广播认领。
+        # 注意 UDP 7799 没有来源认证，不能用「任意来源的无 fId 包」改设备地址。
         if self.fid:
             if fid:
                 if fid != self.fid:
                     return
-            elif self.device_ip and addr[0] != self.device_ip:
-                # 有些固件广播不带 fId，此时至少要求来源 IP 与已认领的一致，
-                # 不能让隔壁热水器的报文改掉本条的设备地址。
+            elif not self.device_ip or addr[0] != self.device_ip:
+                # 已知 fId 但报文不带 fId 时，只能认已记录的 IP；否则丢弃
                 return
-        elif fid:
-            # 还不知道 fId 但配置了 IP：只认这个 IP，避免多台设备时串台
+        else:
             if self.device_ip and addr[0] != self.device_ip:
                 return
-            self.fid = fid
-            _LOGGER.info("本地通道已识别设备 fId：%s（%s）", fid, addr[0])
+            if fid:
+                self.fid = fid
+                _LOGGER.info("本地通道已识别设备 fId：%s（%s）", fid, addr[0])
 
         if self.device_ip and addr[0] != self.device_ip:
             # 设备换了 IP（DHCP 续租），跟着更新
@@ -585,15 +622,20 @@ class VanwardLocalClient:
 
         self.status = status
         self.last_seen = time.time()
+        recovered = self._offline_notified
+        self._offline_notified = False
 
         state = parse_status(status, source="local")
         state["fid"] = self.fid
         state["ip"] = self.device_ip
         state["kind"] = kind
-        self._last_dispatched = state
         # MQTT 发布统一由 __init__.py 挂在状态信号上，本地/云端共用一套，
         # 这里不再直接 publish，避免同一条状态发两次。
         self._dispatch(state)
+        if recovered:
+            # 本地实体在离线时被判为不可用；设备恢复后要补一次连接信号，
+            # 否则只订阅连接信号的实体（例如快捷温度按钮）会一直灰着。
+            self._dispatch_connection()
 
     def _dispatch(self, state: dict[str, Any]) -> None:
         """线程安全地把状态发给本条目自己的实体."""
@@ -612,33 +654,22 @@ class VanwardLocalClient:
             return
         loop.call_soon_threadsafe(async_dispatcher_send, self.hass, signal, state)
 
-    def _publish_mqtt(self, state: dict[str, Any]) -> None:
-        """MQTT 通道存在时，把状态发布到本设备自己的主题（第 3 屏填了服务器才生效）."""
-        publisher = self._mqtt_publisher
-        if publisher is None and self.mqtt_client is not None:
-            publisher = self.mqtt_client.publish
-        if publisher is None or not self.topics:
-            return
+    def _dispatch_connection(self) -> None:
+        """线程安全地通知实体重算可用性（本地超时离线 / 恢复）."""
         try:
-            topics = self.topics
-            # 状态写独立的 state 主题，命令主题只收不发，避免自己发自己收
-            publisher(topics["sensor_kgzt"], str(state.get("switch", "")), retain=True)
-            publisher(topics["sensor_sdwd"], str(state.get("set_temp", "")), retain=True)
-            publisher(topics["sensor_dqsw"], str(state.get("current_temp", "")), retain=True)
-            publisher(topics["sensor_jswd"], str(state.get("inlet_temp", "")), retain=True)
-            publisher(topics["sensor_xhzt"], str(state.get("cruise_mode", "")), retain=True)
-            publisher(topics["sensor_sscs"], str(state.get("real_time_water", "")), retain=True)
-            publisher(topics["sensor_zhsl"], str(state.get("total_water", "")), retain=True)
-            publisher(topics["sensor_sshq"], str(state.get("real_time_gas") or 0), retain=True)
-            publisher(topics["sensor_zhql"], str(state.get("total_gas", "")), retain=True)
-            publisher(
-                topics["mode_state"],
-                "heat" if state.get("power") else "off",
-                retain=True,
-            )
-            publisher(topics["temp_state"], str(state.get("set_temp", "")), retain=True)
-        except Exception as err:  # noqa: BLE001 - MQTT 发布失败不影响本地
-            _LOGGER.debug("MQTT 发布失败：%s", err)
+            from homeassistant.helpers.dispatcher import async_dispatcher_send
+
+            from .mqtt_client import signal_connection_update
+        except Exception:  # noqa: BLE001 - 离线自测时没有 HA
+            return
+        signal = signal_connection_update(
+            self.entry_id or self.fid or self.device_ip or "default"
+        )
+        loop = getattr(self.hass, "loop", None)
+        if loop is None:
+            async_dispatcher_send(self.hass, signal)
+            return
+        loop.call_soon_threadsafe(async_dispatcher_send, self.hass, signal)
 
     # -------------------------------------------------------------- 控制
 
@@ -651,14 +682,20 @@ class VanwardLocalClient:
         ip = self.device_ip or broadcast_address(self.device_ip)
         return (ip or "255.255.255.255", self.port)
 
-    def _send_frame(self, kind: int, payload: dict[str, Any]) -> bool:
-        """发一帧（同步，线程安全）."""
-        if self._sock is None:
+    def _send_frame(
+        self,
+        kind: int,
+        payload: dict[str, Any],
+        target: tuple[str, int] | None = None,
+    ) -> bool:
+        """发一帧（同步，线程安全）；target 为空时用当前设备 IP / 广播."""
+        sock = self._sock
+        if sock is None:
             _LOGGER.warning("本地通道未启动，指令已丢弃")
             return False
         frame = encode_frame(kind, payload, self._next_token())
         try:
-            self._sock.sendto(frame, self._target())
+            sock.sendto(frame, target or self._target())
         except OSError as err:
             _LOGGER.error("本地发送失败：%s", err)
             return False
@@ -668,6 +705,8 @@ class VanwardLocalClient:
         """还没收到状态时主动查询并等一会儿（「无应答也保存」后第一次点按钮）."""
         if self.status is not None:
             return True
+        if self._sock is None:
+            return False
         if timeout is None:
             timeout = STATUS_WAIT_TIMEOUT
         self._send_frame(FRAME_QUERY, {"fId": self.fid, "Status": []})
@@ -689,10 +728,10 @@ class VanwardLocalClient:
         power_off = not _idx(self.status, IDX_POWER)
         if power_off and ensure_power_on and updates.get(SHORT_POWER) != 1:
             _LOGGER.info("热水器处于关机态，先开机再下发")
-            await self._async_send_short({SHORT_POWER: 1})
+            if not await self._async_send_short({SHORT_POWER: 1}):
+                _LOGGER.warning("开机帧发送失败，本次调温已取消")
+                return False
             await asyncio.sleep(LOCAL_POWER_ON_DELAY)
-            if self.status is not None and IDX_POWER < len(self.status):
-                self.status[IDX_POWER] = 1
 
         return await self._async_send_short(updates)
 
@@ -723,7 +762,11 @@ class VanwardLocalClient:
 
     async def async_set_temperature(self, temperature: int) -> bool:
         """设定温度（非法档位直接拒绝）."""
-        temperature = int(temperature)
+        try:
+            temperature = int(temperature)
+        except (TypeError, ValueError, OverflowError):
+            _LOGGER.warning("温度值不是整数：%s，已忽略", temperature)
+            return False
         if not temperature_allowed(temperature):
             _LOGGER.warning("温度 %s℃ 不是固件支持的档位，已拒绝", temperature)
             return False
@@ -731,10 +774,15 @@ class VanwardLocalClient:
 
     async def async_set_bath_mode(self, code: int) -> bool:
         """切换卫浴模式（1 普通 / 3 浴缸 / 17 洗漱 / 24 儿童浴 / 27 冷热浴）."""
-        if int(code) not in BATH_MODES:
+        try:
+            code = int(code)
+        except (TypeError, ValueError, OverflowError):
             _LOGGER.warning("未知卫浴模式码 %s", code)
             return False
-        return await self.async_write({SHORT_BATH_MODE: int(code)})
+        if code not in BATH_MODES:
+            _LOGGER.warning("未知卫浴模式码 %s", code)
+            return False
+        return await self.async_write({SHORT_BATH_MODE: code})
 
     async def async_set_flag(self, mask: int, on: bool) -> bool:
         """设置 / 清除功能位（单巡航、水增压等）."""

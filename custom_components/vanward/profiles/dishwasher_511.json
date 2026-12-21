@@ -1,0 +1,80 @@
+{
+  "id": "dishwasher_511",
+  "name": "洗碗机（511 系列）",
+  "types": ["洗碗机"],
+  "note": "写 7 项 [1,2,3,6,8,11,12]：0 电源、1 程序、2 选项位、4 延时、6 分层洗。程序码随系列不同，默认只保留原始码输入并关闭实体，确认后再开。",
+  "write_map": [1, 2, 3, 6, 8, 11, 12],
+  "fields": [
+    {
+      "key": "power",
+      "name": "电源",
+      "platform": "switch",
+      "write": 0,
+      "read": 1,
+      "on_value": 1,
+      "off_value": 0,
+      "icon": "mdi:power"
+    },
+    {
+      "key": "program_code",
+      "name": "洗涤程序（原始码）",
+      "platform": "number",
+      "write": 1,
+      "read": 2,
+      "min": 0,
+      "max": 20,
+      "step": 1,
+      "icon": "mdi:dishwasher",
+      "enabled_default": false
+    },
+    {
+      "key": "delay_hours",
+      "name": "预约延时",
+      "platform": "number",
+      "write": 4,
+      "read": 8,
+      "min": 0,
+      "max": 24,
+      "step": 1,
+      "unit": "h",
+      "icon": "mdi:timer-outline"
+    },
+    {
+      "key": "layer_wash",
+      "name": "分层洗",
+      "platform": "switch",
+      "write": 6,
+      "read": 12,
+      "on_value": 1,
+      "off_value": 0,
+      "icon": "mdi:layers"
+    },
+    {
+      "key": "error_code",
+      "name": "故障码",
+      "platform": "sensor",
+      "read": 0,
+      "icon": "mdi:alert-circle-outline"
+    },
+    {
+      "key": "work_state",
+      "name": "工作状态",
+      "platform": "sensor",
+      "read": 6,
+      "icon": "mdi:state-machine",
+      "value_map": {
+        "0": "待机",
+        "1": "运行",
+        "2": "完成"
+      }
+    },
+    {
+      "key": "remaining_time",
+      "name": "剩余时间",
+      "platform": "sensor",
+      "read": 10,
+      "unit": "min",
+      "icon": "mdi:timer-sand"
+    }
+  ]
+}

@@ -32,11 +32,22 @@ from .const import (
     MQTT_SENSOR_NAMES,
     mqtt_tail,
 )
-from .mqtt_client import signal_state_update
+from .mqtt_client import signal_connection_update, signal_state_update
+from .profile_entities import ProfileSensor
 
 _LOGGER = logging.getLogger(__name__)
 
 UNIT_CELSIUS = "°C"
+
+
+def _number(value) -> float | None:
+    """把状态里的数值安全转成 float；异常值不让传感器报错."""
+    if value is None:
+        return None
+    try:
+        return float(value)
+    except (TypeError, ValueError, OverflowError):
+        return None
 
 
 async def async_setup_entry(
@@ -47,16 +58,21 @@ async def async_setup_entry(
     """Set up sensors，按设备品类分流."""
     data = hass.data[DOMAIN][entry.entry_id]
     if not data.get("is_water_heater", True):
-        async_add_entities(
-            [
-                VanwardCloudStatusSensor(
-                    hass,
-                    entry.entry_id,
-                    data["device_info"],
-                    data["entry_data"],
-                )
-            ]
-        )
+        entities = [
+            VanwardCloudStatusSensor(
+                hass,
+                entry.entry_id,
+                data["device_info"],
+                data["entry_data"],
+            )
+        ]
+        profile = data.get("profile")
+        if profile is not None:
+            entities.extend(
+                ProfileSensor(hass, data, entry.entry_id, profile, item)
+                for item in profile.fields_for("sensor")
+            )
+        async_add_entities(entities)
         return
 
     args = (hass, entry.entry_id, data["device_info"], data["entry_data"])
@@ -101,6 +117,24 @@ class VanwardBaseSensor(SensorEntity):
         self._attr_unique_id = entity_unique_id(entry_data, self.SUFFIX)
         self._attr_device_info = device_info
 
+    @property
+    def available(self) -> bool:
+        """按当前控制通道判断可用性；拿不到条目信息时不误判."""
+        data = getattr(self.hass, "data", {}).get(DOMAIN, {})
+        if not isinstance(data, dict):
+            return True
+        info = data.get(self._entry_id)
+        if not isinstance(info, dict):
+            return True
+        if info.get("control_mode") == CONTROL_MODE_LOCAL:
+            local_client = info.get("local_client")
+            return local_client is not None and local_client.available
+        ws_client = info.get("ws_client")
+        if ws_client is not None:
+            return ws_client.available
+        # 老配置没有 ws 时仍保留最后一次状态
+        return True
+
     async def async_added_to_hass(self) -> None:
         """Run when entity about to be added."""
         await super().async_added_to_hass()
@@ -109,6 +143,18 @@ class VanwardBaseSensor(SensorEntity):
                 self.hass, signal_state_update(self._entry_id), self._handle_state_update
             )
         )
+        self.async_on_remove(
+            async_dispatcher_connect(
+                self.hass,
+                signal_connection_update(self._entry_id),
+                self._handle_connection_update,
+            )
+        )
+
+    @callback
+    def _handle_connection_update(self) -> None:
+        """控制通道变化时刷新 available；云端重连 / 本地超时都会走到这里."""
+        self.async_write_ha_state()
 
     @callback
     def _handle_state_update(self, state: dict) -> None:
@@ -129,8 +175,9 @@ class VanwardSwitchSensor(VanwardBaseSensor):
 
     @callback
     def _handle_state_update(self, state: dict) -> None:
-        if "switch" in state:
-            self._attr_native_value = state["switch"]
+        value = state.get("switch")
+        if value:
+            self._attr_native_value = value
             self.async_write_ha_state()
 
 
@@ -150,8 +197,10 @@ class VanwardSetTempSensor(VanwardBaseSensor):
     @callback
     def _handle_state_update(self, state: dict) -> None:
         if "set_temp" in state:
-            self._attr_native_value = float(state["set_temp"])
-            self.async_write_ha_state()
+            value = _number(state["set_temp"])
+            if value is not None:
+                self._attr_native_value = value
+                self.async_write_ha_state()
 
 
 class VanwardCurrentTempSensor(VanwardBaseSensor):
@@ -169,8 +218,9 @@ class VanwardCurrentTempSensor(VanwardBaseSensor):
 
     @callback
     def _handle_state_update(self, state: dict) -> None:
-        if state.get("current_temp") is not None:
-            self._attr_native_value = float(state["current_temp"])
+        value = _number(state.get("current_temp"))
+        if value is not None:
+            self._attr_native_value = value
             self.async_write_ha_state()
 
 
@@ -189,8 +239,9 @@ class VanwardInletTempSensor(VanwardBaseSensor):
 
     @callback
     def _handle_state_update(self, state: dict) -> None:
-        if state.get("inlet_temp") is not None:
-            self._attr_native_value = float(state["inlet_temp"])
+        value = _number(state.get("inlet_temp"))
+        if value is not None:
+            self._attr_native_value = value
             self.async_write_ha_state()
 
 
@@ -213,11 +264,11 @@ class VanwardCruiseModeSensor(VanwardBaseSensor):
 
 
 class VanwardRealTimeWaterSensor(VanwardBaseSensor):
-    """Real-time water production sensor."""
+    """Real-time water flow sensor (cloud Status[25])."""
 
-    _attr_name = "实时产水"
-    _attr_device_class = SensorDeviceClass.VOLUME
-    _attr_native_unit_of_measurement = "L"
+    _attr_name = "实时水流量"
+    _attr_device_class = getattr(SensorDeviceClass, "VOLUME_FLOW_RATE", None)
+    _attr_native_unit_of_measurement = "L/min"
     _attr_state_class = SensorStateClass.MEASUREMENT
     SUFFIX = "sscs"
 
@@ -227,8 +278,9 @@ class VanwardRealTimeWaterSensor(VanwardBaseSensor):
 
     @callback
     def _handle_state_update(self, state: dict) -> None:
-        if "real_time_water" in state:
-            self._attr_native_value = state["real_time_water"]
+        value = _number(state.get("real_time_water"))
+        if value is not None:
+            self._attr_native_value = value
             self.async_write_ha_state()
 
 
@@ -247,8 +299,9 @@ class VanwardTotalWaterSensor(VanwardBaseSensor):
 
     @callback
     def _handle_state_update(self, state: dict) -> None:
-        if "total_water" in state:
-            self._attr_native_value = state["total_water"]
+        value = _number(state.get("total_water"))
+        if value is not None:
+            self._attr_native_value = value
             self.async_write_ha_state()
 
 
@@ -267,8 +320,9 @@ class VanwardRealTimeGasSensor(VanwardBaseSensor):
 
     @callback
     def _handle_state_update(self, state: dict) -> None:
-        if state.get("real_time_gas") is not None:
-            self._attr_native_value = state["real_time_gas"]
+        value = _number(state.get("real_time_gas"))
+        if value is not None:
+            self._attr_native_value = value
             self.async_write_ha_state()
 
 
@@ -287,8 +341,9 @@ class VanwardTotalGasSensor(VanwardBaseSensor):
 
     @callback
     def _handle_state_update(self, state: dict) -> None:
-        if "total_gas" in state:
-            self._attr_native_value = state["total_gas"]
+        value = _number(state.get("total_gas"))
+        if value is not None:
+            self._attr_native_value = value
             self.async_write_ha_state()
 
 
@@ -307,8 +362,9 @@ class VanwardFanSensor(VanwardBaseSensor):
 
     @callback
     def _handle_state_update(self, state: dict) -> None:
-        if state.get("fan_rpm") is not None:
-            self._attr_native_value = state["fan_rpm"]
+        value = _number(state.get("fan_rpm"))
+        if value is not None:
+            self._attr_native_value = value
             self.async_write_ha_state()
 
 
@@ -456,23 +512,25 @@ class VanwardCloudStatusSensor(SensorEntity):
 
     @callback
     def _handle_state_update(self, state: dict) -> None:
-        """保存原始数组并刷新."""
+        """保存原始数组并刷新；允许只带 online 的离线通知."""
         raw = state.get("raw")
-        if not isinstance(raw, list):
-            return
-        values: list[int] = []
-        for value in raw:
-            if not isinstance(value, (int, float)):
-                continue
-            try:
-                values.append(int(value))
-            except (ValueError, OverflowError):
-                # NaN / inf 之类的异常数值按 0 展示，别让传感器整个报错
-                values.append(0)
-        self._raw = values
-        self._online = bool(state.get("online", True))
-        self._attr_native_value = "在线" if self._online else "离线"
-        self.async_write_ha_state()
+        if isinstance(raw, list) and raw:
+            values: list[int] = []
+            for value in raw:
+                if not isinstance(value, (int, float)):
+                    # 保留位置，非数字按 0 展示；否则后面的 status_N 会整体错位
+                    values.append(0)
+                    continue
+                try:
+                    values.append(int(value))
+                except (ValueError, OverflowError):
+                    # NaN / inf 之类的异常数值按 0 展示，别让传感器整个报错
+                    values.append(0)
+            self._raw = values
+        if "online" in state:
+            self._online = bool(state.get("online"))
+            self._attr_native_value = "在线" if self._online else "离线"
+            self.async_write_ha_state()
 
     @property
     def extra_state_attributes(self):
