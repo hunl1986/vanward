@@ -1,9 +1,11 @@
 {
     "config": {
         "abort": {
-            "already_configured": "这台设备已经添加过了",
+            "already_configured": "这个万和账号下的设备都已经添加过了",
             "no_new_device": "没有可添加的新设备：这个万和账号下的设备都已经添加过了",
-            "account_not_ready": "这个万和账号的连接还在建立，请等十几秒后再添加；为避免把现有设备踢下线，向导不会重复登录。"
+            "account_not_ready": "这个万和账号的连接还在建立，请等十几秒后再添加；为避免把现有设备踢下线，向导不会重复登录。",
+            "device_added": "「{device}」已添加到现有的万和账号条目",
+            "device_exists": "这台设备已经在万和账号条目里了"
         },
         "error": {
             "invalid_mobile": "手机号格式不正确，请填 11 位数字的手机号",
@@ -16,6 +18,7 @@
             "invalid_ip": "IP 地址格式不正确，例如 192.168.1.11",
             "select_or_ip": "请从下拉框选择检测到的这台热水器，或手动填写它的 IP。",
             "local_no_response": "热水器在 7799 端口没有应答。请确认浴控器已绑定、HA 与热水器在同一网段；确实要保存可勾选「无应答也保存」。",
+            "device_exists": "这台设备已经在万和账号条目里了",
             "unknown": "发生未知错误：{error_msg}"
         },
         "step": {
@@ -123,7 +126,17 @@
         }
     },
     "options": {
+        "abort": {
+            "device_missing": "这个万和账号条目里没有找到设备"
+        },
         "step": {
+            "select_device": {
+                "title": "选择设备",
+                "description": "这个万和账号条目下有 {count} 台设备。请选择要配置的那一台，后面的页面只会修改它。",
+                "data": {
+                    "device_index": "设备"
+                }
+            },
             "init": {
                 "title": "切换控制方式",
                 "description": "当前设备：{device}\n当前控制方式：{current}（本地 IP：{ip}）\n\n云端控制：走万和云，可远程，约 1 秒刷新。\n本地控制：走局域网 UDP 7799，约 0.5 秒响应，需要已绑定原厂浴控器。{heaters_only}{power_help}",
@@ -148,6 +161,7 @@
         },
         "error": {
             "local_water_heater_only": "本地控制只支持热水器。这台设备请选择「云端控制」。",
+            "power_values_same": "开值和关值不能相同，否则这个电源开关无法关闭。",
             "invalid_ip": "IP 地址格式不正确，例如 192.168.1.11",
             "select_or_ip": "请从下拉框选择检测到的这台热水器，或手动填写它的 IP。",
             "local_no_response": "热水器在 7799 端口没有应答。请确认浴控器已绑定、HA 与热水器在同一网段；确实要保存可勾选「无应答也保存」。",
@@ -161,7 +175,7 @@
             "fields": {
                 "entry_id": {
                     "name": "配置条目",
-                    "description": "只对某台设备下发时填它的 entry_id；留空且不填 device_id 时只对非热水器设备生效（热水器请用 climate 实体）。"
+                    "description": "填账号条目的 entry_id 时，会发给该账号下所有非热水器设备；账号下有多台非热水器时建议改用 device_id。留空且不填 device_id 时只对非热水器设备生效。"
                 },
                 "device_id": {
                     "name": "万和设备号",

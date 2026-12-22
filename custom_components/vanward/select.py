@@ -13,10 +13,11 @@ import logging
 from homeassistant.components.select import SelectEntity
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant, callback
+from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers.dispatcher import async_dispatcher_connect
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 
-from . import DOMAIN, entity_unique_id
+from . import entity_unique_id, iter_entry_devices
 from .const import (
     BATH_MODE_BY_NAME,
     BATH_MODES,
@@ -42,41 +43,41 @@ async def async_setup_entry(
     entry: ConfigEntry,
     async_add_entities: AddEntitiesCallback,
 ) -> None:
-    """Set up the bath mode select."""
-    data = hass.data[DOMAIN][entry.entry_id]
-    entry_data = data["entry_data"]
-    if not bool(entry_data.get(CONF_IS_WATER_HEATER, True)):
-        entities = []
-        profile = data.get("profile")
-        if profile is not None:
-            entities.extend(
-                ProfileSelect(hass, data, entry.entry_id, profile, item)
-                for item in profile.fields_for("select")
-                if item.options
-            )
-        if is_range_hood(entry_data) and profile is None:
-            entities.extend(
-                [
-                    VanwardRangeHoodModeSelect(hass, data, entry.entry_id),
-                    VanwardRangeHoodSpeedSelect(hass, data, entry.entry_id),
-                ]
-            )
-        if entities:
-            async_add_entities(entities)
-        return
-    async_add_entities(
-        [
+    """为账号条目下的每台设备创建下拉实体."""
+    all_entities = []
+    for device_key, data in iter_entry_devices(hass, entry):
+        entry_data = data["entry_data"]
+        if not bool(entry_data.get(CONF_IS_WATER_HEATER, True)):
+            entities = []
+            profile = data.get("profile")
+            if profile is not None:
+                entities.extend(
+                    ProfileSelect(hass, data, device_key, profile, item)
+                    for item in profile.fields_for("select")
+                    if item.options
+                )
+            if is_range_hood(entry_data) and profile is None:
+                entities.extend(
+                    [
+                        VanwardRangeHoodModeSelect(hass, data, device_key),
+                        VanwardRangeHoodSpeedSelect(hass, data, device_key),
+                    ]
+                )
+            all_entities.extend(entities)
+            continue
+        all_entities.append(
             VanwardBathModeSelect(
                 hass,
                 data["ws_client"],
                 data["local_client"],
                 data["device_info"],
-                data["entry_data"],
-                entry.entry_id,
+                entry_data,
+                device_key,
                 data["control_mode"],
             )
-        ]
-    )
+        )
+    if all_entities:
+        async_add_entities(all_entities)
 
 
 class VanwardBathModeSelect(SelectEntity):
@@ -100,10 +101,14 @@ class VanwardBathModeSelect(SelectEntity):
         self._attr_unique_id = entity_unique_id(entry_data, "bath_mode")
         self._attr_device_info = device_info
         self._attr_current_option = None
+        # 热水器电源状态：关机 / 首帧未到时卫浴模式不可用
+        self._heater_on: bool | None = None
 
     @property
     def available(self) -> bool:
-        """本地看 UDP 监听，云端看 websocket 连接."""
+        """热水器打开且控制通道可用时才允许切换卫浴模式."""
+        if self._heater_on is not True:
+            return False
         if self._local_mode:
             return self.local_client is not None and self.local_client.available
         if self.ws_client is not None:
@@ -133,23 +138,46 @@ class VanwardBathModeSelect(SelectEntity):
 
     @callback
     def _handle_state_update(self, state: dict) -> None:
-        """更新当前模式；回读未知 / 无效时清空，避免显示过期档位."""
-        if "bath_mode" not in state:
-            return
+        """更新当前模式并刷新可用性；关机时卫浴模式置灰."""
+        refresh = False
+        power = state.get("power")
+        if isinstance(power, bool):
+            self._heater_on = power
+            refresh = True
+        elif isinstance(power, (int, float)):
+            self._heater_on = bool(power)
+            refresh = True
+        elif "switch" in state:
+            self._heater_on = state.get("switch") == "打开"
+            refresh = True
+
         name = state.get("bath_mode")
         if name in BATH_MODES.values():
             if self._attr_current_option != name:
                 self._attr_current_option = name
-                self.async_write_ha_state()
-            return
-        if name is not None:
+                refresh = True
+        elif name is not None:
             _LOGGER.debug("卫浴模式码不在已知范围：%s", name)
-        if self._attr_current_option is not None:
+            if self._attr_current_option is not None:
+                self._attr_current_option = None
+                refresh = True
+        elif "bath_mode" in state and self._attr_current_option is not None:
+            # 回读为空：清空，避免显示过期档位
             self._attr_current_option = None
+            refresh = True
+
+        if refresh:
             self.async_write_ha_state()
 
     async def async_select_option(self, option: str) -> None:
-        """切换模式并下发."""
+        """切换模式并下发；热水器关机时拒绝."""
+        if self._heater_on is not True:
+            reason = (
+                "还没有收到热水器电源状态"
+                if self._heater_on is None
+                else "热水器处于关闭状态"
+            )
+            raise HomeAssistantError(f"{reason}，不能切换卫浴模式；请先打开热水器")
         code = BATH_MODE_BY_NAME.get(option)
         if code is None:
             _LOGGER.warning("未知卫浴模式：%s", option)
@@ -184,11 +212,30 @@ class _VanwardRangeHoodSelectBase(SelectEntity):
         self.ws_client = data["ws_client"]
         self._attr_device_info = data["device_info"]
         self._attr_current_option = None
+        # 烟机电源状态：关机 / 首帧未到时模式与风速不可用
+        self._hood_on: bool | None = None
 
     @property
     def available(self) -> bool:
-        """云端连接断开时置为不可用."""
-        return self.ws_client is not None and self.ws_client.available
+        """云端已连接且烟机开着时才允许切换模式和风速."""
+        if self.ws_client is None or not self.ws_client.available:
+            return False
+        return self._hood_on is True
+
+    def _update_hood_power(self, state: dict) -> bool:
+        """从回读数组 Status[1] 更新电源状态，返回是否需要刷新界面."""
+        raw = state.get("raw")
+        if not isinstance(raw, list) or len(raw) < 2:
+            power = None
+        else:
+            try:
+                power = bool(int(raw[1]))
+            except (TypeError, ValueError, OverflowError):
+                power = None
+        if power == self._hood_on:
+            return False
+        self._hood_on = power
+        return True
 
     async def async_added_to_hass(self) -> None:
         """Subscribe to state updates."""
@@ -243,14 +290,19 @@ class VanwardRangeHoodModeSelect(_VanwardRangeHoodSelectBase):
     @callback
     def _handle_state_update(self, state: dict) -> None:
         """按回读下标刷新模式；未知值清空，避免显示过期档位."""
+        refresh = self._update_hood_power(state)
         code = self._raw_value(state)
         name = RANGE_HOOD_MODES.get(code)
         if name != self._attr_current_option:
             self._attr_current_option = name
+            refresh = True
+        if refresh:
             self.async_write_ha_state()
 
     async def async_select_option(self, option: str) -> None:
         """切换烟机模式."""
+        if self._hood_on is not True:
+            raise HomeAssistantError("烟机处于关闭状态，请先打开电源再切换模式")
         code = RANGE_HOOD_MODE_BY_NAME.get(option)
         if code is None:
             _LOGGER.warning("未知烟机模式：%s", option)
@@ -278,14 +330,19 @@ class VanwardRangeHoodSpeedSelect(_VanwardRangeHoodSelectBase):
     @callback
     def _handle_state_update(self, state: dict) -> None:
         """按回读下标刷新风速；未知值清空，避免显示过期档位."""
+        refresh = self._update_hood_power(state)
         level = self._raw_value(state)
         name = f"{level}档" if level and 1 <= level <= 6 else None
         if name != self._attr_current_option:
             self._attr_current_option = name
+            refresh = True
+        if refresh:
             self.async_write_ha_state()
 
     async def async_select_option(self, option: str) -> None:
         """切换风速档位."""
+        if self._hood_on is not True:
+            raise HomeAssistantError("烟机处于关闭状态，请先打开电源再调节风速")
         if option not in RANGE_HOOD_SPEEDS:
             _LOGGER.warning("未知风速档位：%s", option)
             return

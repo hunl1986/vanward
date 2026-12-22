@@ -48,6 +48,8 @@ CONF_SW_VERSION: Final = "sw_version"
 CONF_DEVICE_TYPE: Final = "device_type"
 # 产品编号（档案生成器用它换控制页地址，运行时只做诊断）
 CONF_PRODUCT_ID: Final = "product_id"
+# 一个账号条目下的设备列表；每个元素是一台设备自己的配置
+CONF_DEVICES: Final = "devices"
 # 设备是否热水器（非热水器只做云端状态展示）
 CONF_IS_WATER_HEATER: Final = "is_water_heater"
 

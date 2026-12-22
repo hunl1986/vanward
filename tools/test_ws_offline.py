@@ -264,6 +264,16 @@ push = ws.pack_frame(0x22, {"Id": "dev", "Status": status})
 op, payload, _ = ws.unpack_frame(push)
 assert op == 0x22 and payload["Status"][6] == 45
 
+# 浮点串 / 空值不能把整帧状态带偏
+assert ws._status_list(["1.0", 2.9, None, "x"]) == [1, 2, 0, 0], ws._status_list(
+    ["1.0", 2.9, None, "x"]
+)
+# 登录 / 设备列表接口直接返回单台设备对象时也要认出来
+single = {"Id": "dev", "Alias": "热水器", "Status": [0, 1]}
+assert ws._device_items(single) == [single], ws._device_items(single)
+assert ws._device_items({"Data": single}) == [single], ws._device_items({"Data": single})
+print("状态列表与单设备兜底通过")
+
 print("全部离线自测通过")
 print("写状态示例：", json.dumps(write))
 print("实体状态示例：", json.dumps(state, ensure_ascii=False))

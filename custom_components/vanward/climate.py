@@ -15,7 +15,7 @@ from homeassistant.core import HomeAssistant, callback
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from homeassistant.helpers.dispatcher import async_dispatcher_connect
 
-from . import DOMAIN, entity_unique_id
+from . import entity_unique_id, iter_entry_devices
 from .const import CONTROL_MODE_LOCAL
 from .mqtt_client import (
     signal_command_received,
@@ -31,10 +31,12 @@ async def async_setup_entry(
     entry: ConfigEntry,
     async_add_entities: AddEntitiesCallback,
 ) -> None:
-    """Set up Vanward Water Heater Climate entity."""
-    data = hass.data[DOMAIN][entry.entry_id]
-    async_add_entities(
-        [
+    """为账号条目下的每台热水器创建 climate 实体."""
+    entities = []
+    for device_key, data in iter_entry_devices(hass, entry):
+        if not data.get("is_water_heater", True):
+            continue
+        entities.append(
             VanwardWaterHeaterClimate(
                 hass,
                 data["ws_client"],
@@ -43,12 +45,13 @@ async def async_setup_entry(
                 data["state_store"],
                 data["device_info"],
                 data["entry_data"],
-                entry.entry_id,
+                device_key,
                 data["control_mode"],
                 data.get("mqtt_topics") or {},
             )
-        ]
-    )
+        )
+    if entities:
+        async_add_entities(entities)
 
 
 class VanwardWaterHeaterClimate(ClimateEntity):
@@ -91,7 +94,7 @@ class VanwardWaterHeaterClimate(ClimateEntity):
         # 本地协议的设定温度档位从 35℃ 起（48 以上跳 50/55/60/65）
         self._attr_min_temp = 35 if self._local_mode else 30
         self._attr_max_temp = 48
-        self._target_temp = 42 if self._local_mode else 42
+        self._target_temp = 42
 
     async def async_added_to_hass(self) -> None:
         """Run when entity about to be added."""

@@ -9,5 +9,5 @@
   "iot_class": "cloud_push",
   "issue_tracker": "https://github.com/hunl1986/vanward/issues",
   "requirements": ["paho-mqtt>=1.6.1,<3.0"],
-  "version": "1.4.0"
+  "version": "1.4.1"
 }

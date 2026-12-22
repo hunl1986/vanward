@@ -16,6 +16,10 @@
 1.4.0 起增加「设备档案」：`profiles/*.json` 用数据描述某品类的写数组
 （`write_map`）与每个字段的下标，命中档案的设备会额外得到电源 / 模式 /
 温度 / 数值 / 按钮等实体，控制优先走 App 同款 HTTP 整包接口，失败回退 ws。
+
+1.4.1 起一个配置条目对应一个万和账号：条目名称为
+``万和智能（手机号）``，``data["devices"]`` 保存该账号下的设备列表，
+每台设备仍各自注册 Home Assistant 设备与实体。
 """
 from __future__ import annotations
 
@@ -30,6 +34,7 @@ import voluptuous as vol
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import (
     CONF_HOST,
+    CONF_NAME,
     CONF_PASSWORD,
     CONF_PORT,
     CONF_USERNAME,
@@ -42,11 +47,13 @@ from homeassistant.helpers.typing import ConfigType
 import homeassistant.helpers.config_validation as cv
 
 from .const import (
+    CONF_ACCOUNT_PASSWORD,
     CONF_ALIAS,
     CONF_CONTROL_MODE,
     CONF_DEVICE_ID,
     CONF_DEVICE_IP,
     CONF_DEVICE_TYPE,
+    CONF_DEVICES,
     CONF_FID,
     CONF_IS_WATER_HEATER,
     CONF_MODEL,
@@ -54,6 +61,9 @@ from .const import (
     CONF_MQTT_TLS,
     CONF_SERIES,
     CONF_SW_VERSION,
+    CONF_TOKEN,
+    CONF_UUID,
+    CONF_WS_DOMAIN,
     CONTROL_MODE_CLOUD,
     CONTROL_MODE_LOCAL,
     DOMAIN,
@@ -128,10 +138,12 @@ async def async_handle_set_status(hass: HomeAssistant, call) -> None:
 
     targets: list[tuple[str, dict[str, Any]]] = []
     for key, info in entries.items():
-        if not isinstance(info, dict):
+        if not isinstance(info, dict) or info.get("is_account_meta"):
             continue
         entry_data = info.get("entry_data") or {}
-        if entry_id and key != entry_id:
+        if not entry_data:
+            continue
+        if entry_id and entry_id not in (key, info.get("account_entry_id")):
             continue
         if device_id and str(entry_data.get(CONF_DEVICE_ID) or "") != str(device_id):
             continue
@@ -139,19 +151,24 @@ async def async_handle_set_status(hass: HomeAssistant, call) -> None:
     if not targets:
         raise HomeAssistantError("没有匹配的设备，请检查 entry_id / device_id")
 
-    # 没指定目标时只对非热水器生效：热水器有专用实体，避免把别的设备的
-    # 状态下标误写进热水器数组（下标含义完全不同）。
-    if not entry_id and not device_id:
-        targets = [
-            item
-            for item in targets
-            if not bool((item[1].get("entry_data") or {}).get(CONF_IS_WATER_HEATER, True))
-        ]
-        if not targets:
+    # 这个服务只写非热水器：热水器的读数组（47 项）和写数组（19 项）
+    # 下标含义不同，按读下标改完再整包下发会写坏设备。
+    non_heaters = [
+        item
+        for item in targets
+        if not bool((item[1].get("entry_data") or {}).get(CONF_IS_WATER_HEATER, True))
+    ]
+    if not non_heaters:
+        if entry_id or device_id:
             raise HomeAssistantError(
-                "没填 entry_id / device_id，且没有非热水器设备可下发；"
-                "热水器请直接用 climate 实体控制"
+                "热水器不支持 vanward.set_status，请用 climate 实体控制；"
+                "该服务只用于非热水器设备"
             )
+        raise HomeAssistantError(
+            "没填 entry_id / device_id，且没有非热水器设备可下发；"
+            "热水器请直接用 climate 实体控制"
+        )
+    targets = non_heaters
 
     # 先整体校验，避免多台设备时写到一半才因为后面某台不合法而报错。
     if not (isinstance(status, list) and status) and (index is None or value is None):
@@ -161,14 +178,6 @@ async def async_handle_set_status(hass: HomeAssistant, call) -> None:
         if ws_client is None:
             raise HomeAssistantError(
                 "这台设备当前不是云端控制（或云端还没启动），无法下发状态"
-            )
-        entry_data = info.get("entry_data") or {}
-        if bool(entry_data.get(CONF_IS_WATER_HEATER, True)):
-            # 热水器的读数组（47 项）和写数组（19 项）下标含义不同，
-            # 通用服务按「读状态下标」改完再整包下发会写坏设备；请走 climate 实体。
-            raise HomeAssistantError(
-                "热水器不支持 vanward.set_status，请用 climate 实体控制；"
-                "该服务只用于非热水器设备"
             )
 
     for key, info in targets:
@@ -190,18 +199,34 @@ async def async_handle_set_status(hass: HomeAssistant, call) -> None:
             _LOGGER.info("服务下发成功：%s 下标 %s = %s", key, index, value)
 
 
+def device_display_name(entry_data: dict[str, Any]) -> str:
+    """设备显示名：别名（型号），没有别名时退回设备类型."""
+    device_type = str(entry_data.get(CONF_DEVICE_TYPE) or "").strip()
+    model = str(entry_data.get(CONF_MODEL) or "").strip()
+    alias = str(entry_data.get(CONF_ALIAS) or "").strip()
+    is_water_heater = bool(entry_data.get(CONF_IS_WATER_HEATER, True))
+    name = alias or device_type or ("万和热水器" if is_water_heater else "万和设备")
+    if model and model not in name:
+        name = f"{name}（{model}）"
+    return name
+
+
 def build_device_info(entry_data: dict[str, Any]) -> dict[str, Any]:
-    """按选中的设备生成 DeviceInfo，让 HA 里显示真实别名与型号."""
+    """按选中的设备生成 DeviceInfo，让 HA 里显示「名称（型号）」."""
     device_id = str(entry_data.get(CONF_DEVICE_ID) or "wanghe101")
     device_type = str(entry_data.get(CONF_DEVICE_TYPE) or "").strip()
     model = str(entry_data.get(CONF_MODEL) or "").strip()
     info: dict[str, Any] = {
         "identifiers": {(DOMAIN, device_id)},
-        "name": entry_data.get(CONF_ALIAS) or device_type or "万和热水器",
+        "name": device_display_name(entry_data),
         "manufacturer": "Vanward 万和",
         # 型号一栏带上设备类型，HA 里能直接看出是热水器还是抽油烟机
         "model": " ".join(part for part in (device_type, model) if part)
-        or "万和热水器",
+        or (
+            "万和热水器"
+            if bool(entry_data.get(CONF_IS_WATER_HEATER, True))
+            else "万和设备"
+        ),
     }
     if entry_data.get(CONF_SW_VERSION):
         info["sw_version"] = entry_data[CONF_SW_VERSION]
@@ -263,6 +288,74 @@ def platforms_for(entry_data: dict[str, Any]) -> list[Platform]:
     return OTHER_PLATFORMS
 
 
+ACCOUNT_KEYS: tuple[str, ...] = (
+    CONF_MOBILE,
+    CONF_ACCOUNT_PASSWORD,
+    CONF_UUID,
+    CONF_TOKEN,
+    CONF_WS_DOMAIN,
+)
+ACCOUNT_META_SUFFIX = "__account__"
+
+
+def _account_meta_key(entry_id: str) -> str:
+    """账号条目自己的元数据 key，不与第一台设备的运行时 key 冲突."""
+    return f"{entry_id}:{ACCOUNT_META_SUFFIX}"
+
+
+def entry_devices(entry_data: dict[str, Any]) -> list[dict[str, Any]]:
+    """取出账号条目下的设备列表；旧单设备条目自动包装成 1 台."""
+    devices = entry_data.get(CONF_DEVICES)
+    if isinstance(devices, list) and devices:
+        return [dict(item) for item in devices if isinstance(item, dict)]
+    # 兼容 1.4.0 及更早的「一条配置 = 一台设备」
+    legacy = {
+        key: value
+        for key, value in entry_data.items()
+        if key not in ACCOUNT_KEYS and key != CONF_DEVICES
+    }
+    # 只有账号字段、没有设备号的空条目不算一台设备，避免界面 / setup
+    # 把空条目当成一台坏设备反复重试。
+    return [legacy] if legacy.get(CONF_DEVICE_ID) else []
+
+
+def account_data(entry_data: dict[str, Any]) -> dict[str, Any]:
+    """只取账号级字段，合并进每台设备给 websocket 用."""
+    return {key: entry_data.get(key) for key in ACCOUNT_KEYS if key in entry_data}
+
+
+def device_runtime_key(entry_id: str, device: dict[str, Any], index: int) -> str:
+    """第一台设备继续用 entry_id，保持旧实体 / 测试 / 服务兼容."""
+    if index == 0:
+        return entry_id
+    tail = str(device.get(CONF_DEVICE_ID) or index)
+    return f"{entry_id}:{tail}"
+
+
+def iter_entry_devices(hass: HomeAssistant, entry: ConfigEntry):
+    """按账号条目遍历设备运行时数据（平台 setup 共用）."""
+    bucket = hass.data.get(DOMAIN, {})
+    meta = bucket.get(_account_meta_key(entry.entry_id)) or {}
+    keys = meta.get("device_keys")
+    if not isinstance(keys, list) or not keys:
+        keys = [entry.entry_id]
+    for key in keys:
+        data = bucket.get(key)
+        if isinstance(data, dict) and not data.get("is_account_meta"):
+            yield key, data
+
+
+def platforms_for_account(entry_data: dict[str, Any]) -> list[Platform]:
+    """账号条目下所有设备平台的并集，顺序稳定."""
+    result: list[Platform] = []
+    for device in entry_devices(entry_data):
+        for platform in platforms_for(device):
+            if platform not in result:
+                result.append(platform)
+    return result or OTHER_PLATFORMS
+
+
+
 async def _async_load_device_profiles(hass: HomeAssistant) -> list:
     """加载设备档案（内置 + 生成 + 用户覆盖），整个集成进程只读一次.
 
@@ -306,8 +399,8 @@ async def async_setup(hass: HomeAssistant, config: ConfigType) -> bool:
     return True
 
 
-async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
-    """Set up Vanward Water Heater from a config entry."""
+async def _async_setup_device_entry(hass: HomeAssistant, entry) -> bool:
+    """为一台设备装配运行时资源；平台由账号级 setup 统一 forward."""
     from .mqtt_client import (
         MQTTClient,
         signal_command_received,
@@ -357,6 +450,17 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     # 本设备专用的 MQTT 主题（带设备号尾号，多台热水器互不覆盖）
     entry_topics = mqtt_topics(entry.data) if is_water_heater else {}
 
+    # 先把运行时字典挂到 hass.data：MQTT / UDP / ws 任何一个启动到一半失败，
+    # 外层 _async_release_entry_resources 都能按这个 key 找到并回收已启动的资源。
+    runtime: dict[str, Any] = {
+        "mqtt_client": None,
+        "local_client": None,
+        "cloud_client": None,
+        "ws_client": None,
+        "state_store": None,
+    }
+    hass.data[DOMAIN][entry.entry_id] = runtime
+
     # MQTT 服务器（第 4 屏填写过才启用）
     mqtt_client = None
     mqtt_host = str(entry.data.get(CONF_HOST) or "").strip()
@@ -387,6 +491,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
             except Exception:  # noqa: BLE001
                 pass
             mqtt_client = None
+        runtime["mqtt_client"] = mqtt_client
         if mqtt_client is not None and is_water_heater:
             try:
                 await hass.async_add_executor_job(
@@ -397,7 +502,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         if mqtt_client is not None:
             _LOGGER.info(
                 "MQTT 已启用：%s:%s",
-                entry.data[CONF_HOST],
+                mqtt_host,
                 entry.data.get(CONF_PORT, 1883),
             )
         else:
@@ -423,6 +528,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
                 port=UDP_PORT,
                 entry_id=entry.entry_id,
             )
+            runtime["local_client"] = local_client
             try:
                 await hass.async_add_executor_job(local_client.start)
             except Exception:  # noqa: BLE001 - 本地通道失败不应拖垮云端 / MQTT
@@ -443,6 +549,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     if control_mode == CONTROL_MODE_CLOUD:
         if entry.data.get(CONF_MOBILE) and entry.data.get(CONF_DEVICE_ID):
             ws_client = VanwardWSClient(hass, entry.data, entry_id=entry.entry_id)
+            runtime["ws_client"] = ws_client
         else:
             _LOGGER.warning(
                 "配置条目里没有手机号 / 设备号，云端通道未启动；请删除集成后重新添加"
@@ -451,9 +558,11 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     # 旧版 voiceControl 指令集（只在老配置里存在，作为兜底）
     command_set = VanwardCommandSet.from_entry_data(entry.data)
     cloud_client = VanwardCloudClient(hass, command_set)
+    runtime["cloud_client"] = cloud_client
 
     # 共享的开关状态记录：温度快捷按钮据此判断要不要下发调温指令
     state_store = VanwardStateStore()
+    runtime["state_store"] = state_store
     entry.async_on_unload(
         async_dispatcher_connect(
             hass, signal_state_update(entry.entry_id), state_store.handle_state_update
@@ -476,7 +585,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
             )
         )
 
-    hass.data[DOMAIN][entry.entry_id] = {
+    runtime.update({
         "mqtt_client": mqtt_client,
         "local_client": local_client,
         "cloud_client": cloud_client,
@@ -488,43 +597,13 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         "is_water_heater": is_water_heater,
         "control_mode": control_mode,
         "profile": profile,
-    }
-
-    try:
-        await hass.config_entries.async_forward_entry_setups(
-            entry, platforms_for(entry.data)
-        )
-    except Exception:
-        # 平台装载失败时把已启动的 MQTT / UDP / WS 线程收掉，避免配置条目
-        # 处于 SETUP_ERROR 却还在后台跑、占着 7799 或 MQTT 连接。
-        _LOGGER.exception("万和集成平台装载失败，正在回收已启动的资源")
-        await _async_release_entry_resources(hass, entry.entry_id)
-        try:
-            # 部分平台可能已经装载成功，一并卸掉，避免留下调用已停止客户端的实体
-            await hass.config_entries.async_unload_platforms(
-                entry, platforms_for(entry.data)
-            )
-        except Exception:  # noqa: BLE001 - 回收失败不掩盖原始装载错误
-            _LOGGER.exception("回收已装载平台失败")
-        raise
-
-    if ws_client is not None:
-        try:
-            await ws_client.async_start()
-        except Exception:
-            _LOGGER.exception("云端 websocket 启动失败，正在回收已启动的资源")
-            await _async_release_entry_resources(hass, entry.entry_id)
-            try:
-                await hass.config_entries.async_unload_platforms(
-                    entry, platforms_for(entry.data)
-                )
-            except Exception:  # noqa: BLE001 - 回收失败不掩盖原始启动错误
-                _LOGGER.exception("回收已装载平台失败")
-            raise
+        "account_entry_id": getattr(entry, "account_entry_id", entry.entry_id),
+    })
 
     _LOGGER.info(
-        "万和集成已启动：%s｜%s｜%s",
-        entry.title,
+        "万和设备已启动：%s（%s）｜%s｜%s",
+        entry.data.get(CONF_ALIAS) or entry.data.get(CONF_DEVICE_ID) or entry.title,
+        entry.data.get(CONF_DEVICE_ID) or "无设备号",
         "本地控制（UDP 7799）" if control_mode == CONTROL_MODE_LOCAL else "云端控制",
         "热水器"
         if is_water_heater
@@ -537,51 +616,177 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     return True
 
 
+async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
+    """账号级条目：装配该手机号下的全部设备，平台统一 forward 一次."""
+    hass.data.setdefault(DOMAIN, {})
+    devices = entry_devices(entry.data)
+    invalid = [item for item in devices if not item.get(CONF_DEVICE_ID)]
+    if invalid:
+        # 设备列表里混进缺 device_id 的坏数据时，跳过它而不是让整个账号
+        # （同账号其他正常设备）一起 setup 失败。
+        _LOGGER.warning(
+            "账号条目 %s 里有 %s 台设备缺少 device_id，已跳过",
+            entry.title,
+            len(invalid),
+        )
+        devices = [item for item in devices if item.get(CONF_DEVICE_ID)]
+    # 同一条目里设备号重复时只装配第一台：否则第二台会用同一个运行时 key
+    # 覆盖第一台，留下没人回收的 ws / UDP / MQTT 连接。
+    deduped: list[dict[str, Any]] = []
+    seen_ids: set[str] = set()
+    for item in devices:
+        device_id = str(item.get(CONF_DEVICE_ID) or "")
+        if device_id in seen_ids:
+            _LOGGER.warning("账号条目 %s 里设备 %s 重复，已跳过重复项", entry.title, device_id)
+            continue
+        seen_ids.add(device_id)
+        deduped.append(item)
+    devices = deduped
+    if not devices:
+        _LOGGER.error("配置条目里没有设备，无法启动：%s", entry.title)
+        return False
+
+    account = account_data(entry.data)
+    device_keys: list[str] = []
+    for index, device in enumerate(devices):
+        key = device_runtime_key(entry.entry_id, device, index)
+        proxy = _DeviceEntryProxy(entry, key, {**account, **device})
+        try:
+            await _async_setup_device_entry(hass, proxy)
+        except Exception:
+            _LOGGER.exception("设备装配失败：%s", device.get(CONF_DEVICE_ID))
+            # 当前设备可能已经启动了 MQTT / 本地 UDP，只是还没写进
+            # device_keys；把它一起回收，避免失败重试时留下重复连接。
+            await _async_release_entry_resources(
+                hass,
+                entry.entry_id,
+                device_keys=list(dict.fromkeys([*device_keys, key])),
+            )
+            raise
+        device_keys.append(key)
+
+    # 账号元数据单独存，避免和第一台设备的运行时 key 冲突
+    hass.data[DOMAIN][_account_meta_key(entry.entry_id)] = {
+        "is_account_meta": True,
+        "device_keys": list(device_keys),
+        "account_entry_id": entry.entry_id,
+        "mobile": entry.data.get(CONF_MOBILE),
+    }
+
+    platforms = platforms_for_account(entry.data)
+    try:
+        await hass.config_entries.async_forward_entry_setups(entry, platforms)
+    except Exception:
+        _LOGGER.exception("万和集成平台装载失败，正在回收已启动的资源")
+        await _async_release_entry_resources(hass, entry.entry_id)
+        try:
+            await hass.config_entries.async_unload_platforms(entry, platforms)
+        except Exception:  # noqa: BLE001
+            _LOGGER.exception("回收已装载平台失败")
+        raise
+
+    for key in device_keys:
+        data = hass.data.get(DOMAIN, {}).get(key) or {}
+        ws_client = data.get("ws_client")
+        if ws_client is None:
+            continue
+        try:
+            await ws_client.async_start()
+        except Exception:
+            _LOGGER.exception("云端 websocket 启动失败，正在回收已启动的资源")
+            await _async_release_entry_resources(hass, entry.entry_id)
+            try:
+                await hass.config_entries.async_unload_platforms(entry, platforms)
+            except Exception:  # noqa: BLE001
+                _LOGGER.exception("回收已装载平台失败")
+            raise
+
+    _LOGGER.info(
+        "万和账号条目已启动：%s｜%s 台设备",
+        entry.title,
+        len(device_keys),
+    )
+    return True
+
+
+class _DeviceEntryProxy:
+    """把账号条目包装成「一台设备条目」，复用单设备装配函数."""
+
+    def __init__(self, real_entry: ConfigEntry, device_key: str, data: dict[str, Any]):
+        self._real_entry = real_entry
+        self.entry_id = device_key
+        self.account_entry_id = real_entry.entry_id
+        self.data = data
+        self.title = real_entry.title
+
+    def async_on_unload(self, callback) -> None:
+        self._real_entry.async_on_unload(callback)
+
+
 async def async_migrate_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
-    """把旧配置升级到 v4：补上控制方式与设备品类字段."""
+    """把旧配置升级到 v5：一台设备包装成账号下的设备列表."""
+    if entry.version >= 5:
+        return True
+
+    data = dict(entry.data)
     if entry.version < 4:
-        data = dict(entry.data)
         data.setdefault(CONF_CONTROL_MODE, CONTROL_MODE_CLOUD)
         data.setdefault(CONF_IS_WATER_HEATER, True)
         data.setdefault(CONF_DEVICE_IP, "")
         data.setdefault(CONF_FID, "")
-        hass.config_entries.async_update_entry(entry, data=data, version=4)
-        if not entry.data.get(CONF_MOBILE):
-            _LOGGER.warning(
-                "旧配置已升级到 v4，但里面没有手机号 / 密码，云端通道不会启动；"
-                "请删除该集成后重新添加"
-            )
+    if not isinstance(data.get(CONF_DEVICES), list) or not data.get(CONF_DEVICES):
+        data[CONF_DEVICES] = entry_devices(data)
+
+    mobile = str(data.get(CONF_MOBILE) or "").strip()
+    title = f"万和智能（{mobile}）" if mobile else entry.title
+    hass.config_entries.async_update_entry(entry, data=data, title=title, version=5)
+    if not mobile:
+        _LOGGER.warning(
+            "旧配置已升级到 v5，但里面没有手机号 / 密码，云端通道不会启动；"
+            "请删除该集成后重新添加"
+        )
     return True
 
 
-async def _async_release_entry_resources(hass: HomeAssistant, entry_id: str) -> None:
-    """停止某条配置条目的云端 / 本地 / MQTT 资源（卸载与启动失败共用）."""
-    data = hass.data.get(DOMAIN, {}).pop(entry_id, None) or {}
-    ws_client = data.get("ws_client")
-    if ws_client is not None:
-        try:
-            await ws_client.async_stop()
-        except Exception:  # noqa: BLE001 - 卸载不应被单个资源拖垮
-            _LOGGER.exception("停止云端 websocket 失败")
-    local_client = data.get("local_client")
-    if local_client is not None:
-        try:
-            await hass.async_add_executor_job(local_client.stop)
-        except Exception:  # noqa: BLE001
-            _LOGGER.exception("停止本地 UDP 监听失败")
-    mqtt_client = data.get("mqtt_client")
-    if mqtt_client is not None:
-        # paho 的 loop_stop() 会 join 线程，必须放到 executor，否则卡事件循环
-        try:
-            await hass.async_add_executor_job(mqtt_client.disconnect)
-        except Exception:  # noqa: BLE001
-            _LOGGER.exception("断开 MQTT 失败")
+async def _async_release_entry_resources(
+    hass: HomeAssistant, entry_id: str, device_keys: list[str] | None = None
+) -> None:
+    """停止账号条目下所有设备的云端 / 本地 / MQTT 资源."""
+    bucket = hass.data.get(DOMAIN, {})
+    if device_keys is None:
+        meta = bucket.pop(_account_meta_key(entry_id), None) or {}
+        keys = meta.get("device_keys")
+        device_keys = keys if isinstance(keys, list) and keys else [entry_id]
+    else:
+        bucket.pop(_account_meta_key(entry_id), None)
+
+    for key in device_keys:
+        data = bucket.pop(key, None) or {}
+        ws_client = data.get("ws_client")
+        if ws_client is not None:
+            try:
+                await ws_client.async_stop()
+            except Exception:  # noqa: BLE001 - 卸载不应被单个资源拖垮
+                _LOGGER.exception("停止云端 websocket 失败")
+        local_client = data.get("local_client")
+        if local_client is not None:
+            try:
+                await hass.async_add_executor_job(local_client.stop)
+            except Exception:  # noqa: BLE001
+                _LOGGER.exception("停止本地 UDP 监听失败")
+        mqtt_client = data.get("mqtt_client")
+        if mqtt_client is not None:
+            # paho 的 loop_stop() 会 join 线程，必须放到 executor，否则卡事件循环
+            try:
+                await hass.async_add_executor_job(mqtt_client.disconnect)
+            except Exception:  # noqa: BLE001
+                _LOGGER.exception("断开 MQTT 失败")
 
 
 async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     """Unload a config entry."""
     unload_ok = await hass.config_entries.async_unload_platforms(
-        entry, platforms_for(entry.data)
+        entry, platforms_for_account(entry.data)
     )
 
     if unload_ok:
@@ -589,6 +794,10 @@ async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         # 条目重载 / 移除时丢掉档案缓存，用户改完 vanward_profiles/*.json
         # 后「重载集成」就能生效，不必重启整个 Home Assistant。
         hass.data.pop(f"{DOMAIN}_profiles", None)
+    else:
+        # 平台没卸干净时保留连接，避免实体还挂着一半但 ws 已被关掉；
+        # HA 会把这次卸载判为失败，不会把条目从已加载列表里移除。
+        _LOGGER.warning("万和条目平台卸载失败，本次保留云端 / 本地 / MQTT 资源：%s", entry.title)
 
     return unload_ok
 
@@ -604,7 +813,7 @@ def _send_discovery_configs(mqtt_client, entry_data: dict[str, Any] | None = Non
 
     device_info = {
         "identifiers": [str(entry_data.get(CONF_DEVICE_ID) or "wanghe101")],
-        "name": entry_data.get(CONF_ALIAS) or "万和热水器",
+        "name": device_display_name(entry_data),
         "manufacturer": "Vanward 万和",
         "model": " ".join(
             part
@@ -623,7 +832,8 @@ def _send_discovery_configs(mqtt_client, entry_data: dict[str, Any] | None = Non
     topics = mqtt_topics(entry_data)
 
     climate_config = {
-        "name": "万和热水器",
+        # 第 4 屏填写的名称最终落到 MQTT 温控实体上；留空才用默认名。
+        "name": str(entry_data.get(CONF_NAME) or "万和热水器"),
         "modes": ["off", "heat"],
         "temperature_command_topic": topics["temp_cmd"],
         "temperature_state_topic": topics["temp_state"],

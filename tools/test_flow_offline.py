@@ -100,8 +100,12 @@ class _FakeConfigFlowBase:
     def async_create_entry(self, title, data):
         return {"type": "create_entry", "title": title, "data": data}
 
-    def async_abort(self, reason):
-        return {"type": "abort", "reason": reason}
+    def async_abort(self, reason, description_placeholders=None):
+        return {
+            "type": "abort",
+            "reason": reason,
+            "placeholders": description_placeholders or {},
+        }
 
     async def async_set_unique_id(self, unique_id):
         self._unique_id = unique_id
@@ -280,6 +284,9 @@ _spec.loader.exec_module(core)
 
 switch_mod = load("vw.switch", ROOT / "switch.py")
 sensor_mod = load("vw.sensor", ROOT / "sensor.py")
+select_mod = load("vw.select", ROOT / "select.py")
+button_mod = load("vw.button", ROOT / "button.py")
+state_mod = load("vw.state_store", ROOT / "state_store.py")
 mqtt_mod = load("vw.mqtt_client_real", ROOT / "mqtt_client.py")
 profile_mod = load("vw.device_profile", ROOT / "device_profile.py")
 profile_entities = load("vw.profile_entities", ROOT / "profile_entities.py")
@@ -397,6 +404,15 @@ class _FakeFlowConfigEntries:
 
     def async_entries(self, domain):
         return list(self.entries)
+
+    def async_update_entry(self, entry, data=None, **kwargs):
+        if data is not None:
+            entry.data = dict(data)
+        for key, value in kwargs.items():
+            setattr(entry, key, value)
+
+    async def async_reload(self, entry_id):
+        return True
 
 
 class _FakeHass:
@@ -563,6 +579,21 @@ async def flow_tests():
         (res.get("step_id"), flow2._device.get(const.CONF_DEVICE_IP)),
     )
 
+    ip, fid, pick = cf._resolve_local_input(
+        {
+            cf._PICKED_DEVICE: "192.168.1.11|3159f685ea51417286c47a77fc4e9557",
+            const.CONF_DEVICE_IP: "192.168.1.60",
+            const.CONF_FID: "",
+        },
+        default_ip="",
+        default_fid="",
+    )
+    check(
+        "4-32 没有默认 IP 时手填 IP 仍优先于下拉框",
+        ip == "192.168.1.60" and pick == cf._PICK_MANUAL,
+        (ip, fid, pick),
+    )
+
 
 # ================================================================ 5. 本地客户端下发
 class FakeSock:
@@ -608,6 +639,11 @@ async def client_tests():
     frames = [local.decode_frame(raw)[2] for raw, _addr in client._sock.sent]
     check("5-2 关机态调温共 6 帧（3 开机 + 3 温度）", len(frames) == 6, len(frames))
     check("5-3 前 3 帧是开机", all(f["Status"][1] == 1 for f in frames[:3]) and len(frames[0]["Status"]) == 9, frames[:1])
+    check(
+        "5-3b 后 3 帧也显式带开机位（关机态调温不被固件忽略）",
+        all(f["Status"][1] == 1 for f in frames[3:]),
+        [f["Status"][1] for f in frames],
+    )
     check("5-4 后 3 帧是 45℃", all(f["Status"][3] == 45 for f in frames[3:]), [f["Status"][3] for f in frames[3:]])
     check("5-5 帧里带 fId", all(f["fId"] == "3159f685ea51417286c47a77fc4e9557" for f in frames), frames[0].get("fId"))
     check("5-6 发往设备 7799", all(addr == ("192.168.1.11", 7799) for _r, addr in client._sock.sent), client._sock.sent[0][1])
@@ -629,6 +665,40 @@ async def client_tests():
     check("5-10 单巡航置 bit0", ok and all(f["Status"][2] & 0x80 for f in frames), [f["Status"][2] for f in frames])
     ok = await client.async_set_flag(local.FLAG_SINGLE_CRUISE, False)
     check("5-11 单巡航清 bit0", ok and not (client.status[local.IDX_FLAGS] & 0x80), client.status[local.IDX_FLAGS])
+
+    # 关机态关闭单巡航：只能清功能位，绝不能先开机
+    client.status[local.IDX_POWER] = 0
+    client.status[local.IDX_FLAGS] = 0x80
+    client._sock.sent.clear()
+    ok = await client.async_set_flag(local.FLAG_SINGLE_CRUISE, False)
+    frames = [local.decode_frame(raw)[2] for raw, _a in client._sock.sent]
+    check(
+        "5-11a 关机态关单巡航不会先开机",
+        ok
+        and len(frames) == local.LOCAL_SEND_REPEAT
+        and all(f["Status"][1] == 0 and not (f["Status"][2] & 0x80) for f in frames),
+        [(f["Status"][1], f["Status"][2]) for f in frames],
+    )
+
+    # 首帧未到就点单巡航：必须先等状态，不能在 flags=0 的基础上覆盖掉已有功能位
+    fresh_flag = local.VanwardLocalClient(
+        FakeHass2(), device_ip="192.168.1.11", fid="3159f685ea51417286c47a77fc4e9557"
+    )
+    fresh_flag._sock = FakeSock()
+    fresh_flag._dispatch = lambda state: None
+
+    async def _give_flags() -> bool:
+        fresh_flag.status = [0, 1, 0x10, 42] + [0] * 43
+        return True
+
+    fresh_flag._async_wait_status = _give_flags
+    ok = await fresh_flag.async_set_flag(local.FLAG_SINGLE_CRUISE, True)
+    frames = [local.decode_frame(raw)[2] for raw, _a in fresh_flag._sock.sent]
+    check(
+        "5-11b 首帧前开单巡航保留原有 E享 位",
+        ok and frames and all(f["Status"][2] == 0x90 for f in frames),
+        [f["Status"][2] for f in frames],
+    )
 
     # 认领规则：fId 未知但知道 IP 时，别的设备的广播不能认领（多设备防串台）
     snooper = local.VanwardLocalClient(FakeHass2(), device_ip="192.168.1.11", fid="")
@@ -992,6 +1062,49 @@ async def options_tests():
     await asyncio.sleep(0)
     check("6-29 非热水器保存后重载", flow3.hass.config_entries.reloads == ["entry-1"], flow3.hass.config_entries.reloads)
 
+    # 旧条目 / 手改脏数据不能让选项页崩溃
+    hood_bad = FakeEntry({
+        **FAKE_ACCOUNT,
+        const.CONF_DEVICE_ID: HOOD[const.CONF_DEVICE_ID],
+        const.CONF_ALIAS: HOOD[const.CONF_ALIAS],
+        const.CONF_MODEL: HOOD[const.CONF_MODEL],
+        const.CONF_DEVICE_TYPE: "抽油烟机",
+        const.CONF_IS_WATER_HEATER: False,
+        const.CONF_CONTROL_MODE: MODE_LOCAL,
+        const.CONF_POWER_INDEX: "abc",
+        const.CONF_POWER_ON_VALUE: "1.0",
+        const.CONF_POWER_OFF_VALUE: None,
+    })
+    flow_bad = cf.ConfigFlow.async_get_options_flow(hood_bad)
+    flow_bad.hass = FakeHass3()
+    res = await flow_bad.async_step_init()
+    markers_bad = {m.key: m for m in res["schema"].schema}
+    check(
+        "6-29b 脏电源字段回退默认值，选项页不崩溃",
+        res["step_id"] == "init"
+        and (markers_bad[const.CONF_POWER_INDEX].default,
+             markers_bad[const.CONF_POWER_ON_VALUE].default,
+             markers_bad[const.CONF_POWER_OFF_VALUE].default) == (1, 1, 0),
+        [getattr(markers_bad.get(k), "default", None) for k in (
+            const.CONF_POWER_INDEX, const.CONF_POWER_ON_VALUE, const.CONF_POWER_OFF_VALUE
+        )],
+    )
+    mode_marker = list(res["schema"].schema)[0]
+    check("6-29c 非热水器旧 local 模式回落到 cloud 默认", mode_marker.default == MODE_CLOUD, mode_marker.default)
+
+    res = await flow3.async_step_init({
+        const.CONF_CONTROL_MODE: MODE_CLOUD,
+        const.CONF_POWER_INDEX: 1,
+        const.CONF_POWER_ON_VALUE: 2,
+        const.CONF_POWER_OFF_VALUE: 2,
+    })
+    check(
+        "6-29d 非热水器开值与关值相同被拦截",
+        res.get("step_id") == "init"
+        and res["errors"].get(const.CONF_POWER_OFF_VALUE) == "power_values_same",
+        res.get("errors"),
+    )
+
     # 非法 IP / 无应答 / 强制保存
     entry4 = heater_entry(MODE_CLOUD)
     flow4 = cf.ConfigFlow.async_get_options_flow(entry4)
@@ -1343,20 +1456,20 @@ async def switch_tests():
     single.async_write_ha_state = lambda: single_writes.append(True)
     boost.async_write_ha_state = lambda: None
 
-    single._handle_state_update({"source": "cloud", "cruise_mode_code": 0x80})
+    single._handle_state_update({"source": "cloud", "cruise_mode_code": 0x80, "power": True})
     check("10-9b 云端单巡航按 bit7 回读", single._attr_is_on is True, single._attr_is_on)
-    single._handle_state_update({"source": "cloud", "cruise_mode_code": 0x00})
+    single._handle_state_update({"source": "cloud", "cruise_mode_code": 0x00, "power": True})
     check("10-9c 云端单巡航 bit7 清 0 后关闭", single._attr_is_on is False, single._attr_is_on)
     before = len(single_writes)
-    single._handle_state_update({"source": "cloud", "cruise_mode_code": 0x00})
+    single._handle_state_update({"source": "cloud", "cruise_mode_code": 0x00, "power": True})
     check(
         "10-9c2 状态没变也刷新一次可用性",
         len(single_writes) == before + 1,
         (before, len(single_writes)),
     )
-    boost._handle_state_update({"source": "cloud", "cruise_mode_code": 0xA0})
+    boost._handle_state_update({"source": "cloud", "cruise_mode_code": 0xA0, "power": True})
     check("10-9d 云端水增压按 bit5 回读", boost._attr_is_on is True, boost._attr_is_on)
-    boost._handle_state_update({"source": "cloud", "cruise_mode_code": 0x80})
+    boost._handle_state_update({"source": "cloud", "cruise_mode_code": 0x80, "power": True})
     check("10-9e 云端水增压 bit5 清 0 后关闭", boost._attr_is_on is False, boost._attr_is_on)
 
     await single.async_turn_on()
@@ -1366,6 +1479,168 @@ async def switch_tests():
         "10-9f 云端零冷水开关走各自方法",
         cruise_client.calls == [("single", True), ("single", False), ("boost", True)],
         cruise_client.calls,
+    )
+
+    # 热水器关机后：单巡航 / 水增压置灰且拒绝打开，不能再顺手开机
+    single._handle_state_update({"source": "cloud", "cruise_mode_code": 0x00, "power": False})
+    boost._handle_state_update({"source": "cloud", "cruise_mode_code": 0x00, "power": False})
+    before_calls = list(cruise_client.calls)
+    rejected = False
+    try:
+        await single.async_turn_on()
+    except Exception:
+        rejected = True
+    check(
+        "10-9g 热水器关闭时单巡航不可用",
+        single.available is False,
+        single.available,
+    )
+    check(
+        "10-9h 热水器关闭时单巡航拒绝打开且不下发",
+        rejected and cruise_client.calls == before_calls,
+        cruise_client.calls,
+    )
+    rejected = False
+    try:
+        await boost.async_turn_on()
+    except Exception:
+        rejected = True
+    check(
+        "10-9i 热水器关闭时水增压拒绝打开且不下发",
+        boost.available is False
+        and rejected
+        and cruise_client.calls == before_calls,
+        (boost.available, cruise_client.calls),
+    )
+
+    # 水增压即使上一次留着重开状态，热水器关机后也不允许再操作（包括关闭）
+    boost._handle_state_update(
+        {"source": "cloud", "cruise_mode_code": 0x20, "power": True}
+    )
+    boost._handle_state_update(
+        {"source": "cloud", "cruise_mode_code": 0x20, "power": False}
+    )
+    before_calls = list(cruise_client.calls)
+    rejected = False
+    try:
+        await boost.async_turn_off()
+    except Exception:
+        rejected = True
+    check(
+        "10-9i2 水增压留开但热水器关闭时整体置灰且拒绝操作",
+        boost._attr_is_on is True
+        and boost.available is False
+        and rejected
+        and cruise_client.calls == before_calls,
+        (boost._attr_is_on, boost.available, cruise_client.calls),
+    )
+    fresh = switch_mod.VanwardFlagSwitch(
+        FakeHass3(), cruise_client, None, {}, cruise_data["entry_data"],
+        "entry-fresh", MODE_CLOUD, "单巡航", "single_cruise",
+        local.FLAG_SINGLE_CRUISE, "mdi:sync",
+    )
+    check(
+        "10-9j 首帧未到时不显示可用，避免提前开机",
+        fresh.available is False,
+        fresh.available,
+    )
+
+    # 卫浴模式 / 38℃ / 42℃ 按钮：关机时置灰且拒绝执行
+    class HeaterModeClient:
+        def __init__(self):
+            self.available = True
+            self.calls = []
+
+        async def async_set_temperature(self, value):
+            self.calls.append(("temp", value))
+            return True
+
+        async def async_set_bath_mode(self, code):
+            self.calls.append(("bath", code))
+            return True
+
+    power = state_mod.VanwardStateStore()
+    power.set_power(False)
+    heater_client = HeaterModeClient()
+    entry_data = {const.CONF_DEVICE_ID: "mode123"}
+    preset = button_mod.VanwardPresetButton(
+        FakeHass3(), heater_client, None, None, power, {}, entry_data,
+        "entry-mode", "38", MODE_CLOUD,
+    )
+    preset.async_write_ha_state = lambda: None
+    check("10-9k 关机时 38℃ 按钮不可用", preset.available is False, preset.available)
+    rejected = False
+    try:
+        await preset.async_press()
+    except Exception:
+        rejected = True
+    check(
+        "10-9l 关机时 38℃ 按钮拒绝执行",
+        rejected and heater_client.calls == [],
+        heater_client.calls,
+    )
+    power.set_power(True)
+    check("10-9m 开机后 38℃ 按钮恢复可用", preset.available is True, preset.available)
+    await preset.async_press()
+    check(
+        "10-9n 开机后 38℃ 按钮正常下发",
+        heater_client.calls == [("temp", 38)],
+        heater_client.calls,
+    )
+
+    bath = select_mod.VanwardBathModeSelect(
+        FakeHass3(), heater_client, None, {}, entry_data, "entry-mode", MODE_CLOUD
+    )
+    bath.async_write_ha_state = lambda: None
+    bath._handle_state_update({"power": False, "bath_mode": "普通"})
+    check("10-9o 关机时卫浴模式不可用", bath.available is False, bath.available)
+    before_calls = list(heater_client.calls)
+    rejected = False
+    try:
+        await bath.async_select_option("洗漱")
+    except Exception:
+        rejected = True
+    check(
+        "10-9p 关机时卫浴模式拒绝切换",
+        rejected and heater_client.calls == before_calls,
+        heater_client.calls,
+    )
+    bath._handle_state_update({"power": True, "bath_mode": "普通"})
+    check("10-9q 开机后卫浴模式恢复可用", bath.available is True, bath.available)
+    await bath.async_select_option("洗漱")
+    check(
+        "10-9r 开机后卫浴模式正常下发",
+        heater_client.calls[-1] == ("bath", 17),
+        heater_client.calls,
+    )
+
+    # 云端控制 + 本地 UDP 补状态时，「控制通道」不能被 source=local 改成「本地控制」
+    channel_data = {
+        const.CONF_DEVICE_IP: "192.168.1.11",
+        const.CONF_FID: "fid-1",
+    }
+    channel = sensor_mod.VanwardChannelSensor(
+        FakeHass3(), "entry-channel", {}, channel_data, control_mode=MODE_CLOUD
+    )
+    channel.async_write_ha_state = lambda: None
+    channel._handle_state_update({"source": "local"})
+    check(
+        "10-9s 云端模式下本地补状态不改控制通道",
+        channel._attr_native_value == "云端控制"
+        and channel.extra_state_attributes["state_source"] == "local"
+        and channel.extra_state_attributes["local_state_supplement"] is True,
+        channel.extra_state_attributes,
+    )
+    channel_local = sensor_mod.VanwardChannelSensor(
+        FakeHass3(), "entry-channel-local", {}, channel_data, control_mode=MODE_LOCAL
+    )
+    channel_local.async_write_ha_state = lambda: None
+    channel_local._handle_state_update({"source": "cloud"})
+    check(
+        "10-9t 本地模式下云端帧也不改控制通道",
+        channel_local._attr_native_value == "本地控制"
+        and channel_local.extra_state_attributes["control_mode"] == "local",
+        channel_local.extra_state_attributes,
     )
 
     # 烟机：10 项短控制帧（网页实测格式）
@@ -1485,6 +1760,16 @@ async def switch_tests():
     hood_client.connected = False
     check("10-16b 烟机实体断开时不可用", light.available is False, light.available)
     hood_client.connected = True
+
+    # 烟机关机后照明 / 延时 / 模式 / 风速都必须置灰并拒绝动作
+    light._handle_state_update({"raw": [0, 0, 0, 0, 0, 2, 4]})
+    check("10-16c 烟机关机时照明置灰", light.available is False, light.available)
+    before = len(hood_client.calls)
+    try:
+        await light.async_turn_on()
+    except core.HomeAssistantError:
+        pass
+    check("10-16d 烟机关机时照明拒绝动作", len(hood_client.calls) == before, hood_client.calls)
 
 
 # ================================================================ 11. 多设备隔离 / 可用性 / MQTT 唯一 ID
@@ -2205,6 +2490,165 @@ async def setup_smoke_tests():
         hass.config_entries.platform_calls[-1],
     )
 
+    # 1.4.1 账号条目：两台设备共用一条条目，平台只 forward 一次
+    account = types.SimpleNamespace(
+        entry_id="account-1",
+        title="万和智能（13800000000）",
+        version=5,
+        async_on_unload=lambda callback: None,
+        data={
+            const.CONF_MOBILE: "13800000000",
+            const.CONF_ACCOUNT_PASSWORD: "pwd",
+            const.CONF_UUID: "uuid-1",
+            const.CONF_TOKEN: "token-1",
+            const.CONF_WS_DOMAIN: "rubyusercomet.vanward.com",
+            const.CONF_DEVICES: [
+                {
+                    const.CONF_DEVICE_ID: "hood-a",
+                    const.CONF_ALIAS: "烟机 A",
+                    const.CONF_DEVICE_TYPE: "吸油烟机",
+                    const.CONF_MODEL: "CXW-1",
+                    const.CONF_IS_WATER_HEATER: False,
+                    const.CONF_CONTROL_MODE: const.CONTROL_MODE_CLOUD,
+                },
+                {
+                    const.CONF_DEVICE_ID: "hood-b",
+                    const.CONF_ALIAS: "烟机 B",
+                    const.CONF_DEVICE_TYPE: "吸油烟机",
+                    const.CONF_MODEL: "CXW-2",
+                    const.CONF_IS_WATER_HEATER: False,
+                    const.CONF_CONTROL_MODE: const.CONTROL_MODE_CLOUD,
+                },
+            ],
+        },
+    )
+    original_start = ws.VanwardAccountSession.async_start
+    before_calls = len(hass.config_entries.platform_calls)
+
+    async def fake_account_start(session):
+        return None
+
+    ws.VanwardAccountSession.async_start = fake_account_start
+    try:
+        ok3 = await core.async_setup_entry(hass, account)
+    finally:
+        ws.VanwardAccountSession.async_start = original_start
+    bucket = hass.data.get(const.DOMAIN, {})
+    meta = bucket.get("account-1:__account__") or {}
+    check(
+        "13-7 账号条目装配两台设备",
+        ok3 is True
+        and len(meta.get("device_keys") or []) == 2
+        and "account-1" in bucket
+        and "account-1:hood-b" in bucket,
+        meta,
+    )
+    check(
+        "13-8 账号条目只 forward 一次平台",
+        len(hass.config_entries.platform_calls) == before_calls + 1
+        and hass.config_entries.platform_calls[-1],
+        hass.config_entries.platform_calls,
+    )
+
+
+async def account_entry_tests():
+    """1.4.1：一个账号条目下挂多台设备，追加而不是新建条目."""
+    # 首次添加：标题是账号，设备列表只放 1 台
+    flow = new_flow()
+    await flow.async_step_user({const.CONF_MOBILE: "13800000000", PWD: "pwd"})
+    res = await flow.async_step_device(
+        {const.CONF_DEVICE_ID: HOOD[const.CONF_DEVICE_ID], const.CONF_CONTROL_MODE: MODE_CLOUD}
+    )
+    check(
+        "15-1 新账号条目标题为「万和智能（手机号）」",
+        res["type"] == "create_entry" and res["title"] == "万和智能（13800000000）",
+        res,
+    )
+    check(
+        "15-2 新条目写入 devices 列表",
+        len(res["data"].get(const.CONF_DEVICES) or []) == 1
+        and res["data"][const.CONF_DEVICES][0][const.CONF_DEVICE_ID] == HOOD[const.CONF_DEVICE_ID],
+        res["data"].get(const.CONF_DEVICES),
+    )
+
+    # 已有账号条目：第二台设备追加进同一 data["devices"]
+    first = {
+        **HEATER,
+        const.CONF_IS_WATER_HEATER: True,
+        const.CONF_CONTROL_MODE: MODE_CLOUD,
+    }
+    entry = FakeEntry({**FAKE_ACCOUNT, **first, const.CONF_DEVICES: [first]})
+    flow = cf.ConfigFlow()
+    flow.hass = _FakeHass([entry])
+    await flow.async_step_user(None)
+    # 模拟复用会话时刷新了 token：追加设备必须把新凭据写回账号条目
+    flow._account[const.CONF_TOKEN] = "refreshed-token"
+    res = await flow.async_step_device(
+        {const.CONF_DEVICE_ID: HOOD[const.CONF_DEVICE_ID], const.CONF_CONTROL_MODE: MODE_CLOUD}
+    )
+    devices = entry.data.get(const.CONF_DEVICES) or []
+    check(
+        "15-3 第二台设备追加到原账号条目",
+        res["type"] == "abort" and res["reason"] == "device_added" and len(devices) == 2,
+        (res, devices),
+    )
+    check(
+        "15-4 追加后第一台配置不变",
+        devices[0].get(const.CONF_DEVICE_ID) == HEATER[const.CONF_DEVICE_ID]
+        and devices[0].get(const.CONF_DEVICE_IP) == HEATER[const.CONF_DEVICE_IP],
+        devices[0] if devices else None,
+    )
+    check(
+        "15-4b 追加设备把刷新后的账号凭据写回条目",
+        entry.data.get(const.CONF_TOKEN) == "refreshed-token",
+        entry.data.get(const.CONF_TOKEN),
+    )
+
+    # 配置页多设备：先选设备，再只改选中的那台
+    hood = {
+        **HOOD,
+        const.CONF_IS_WATER_HEATER: False,
+        const.CONF_CONTROL_MODE: MODE_CLOUD,
+        const.CONF_POWER_INDEX: 1,
+        const.CONF_POWER_ON_VALUE: 1,
+        const.CONF_POWER_OFF_VALUE: 0,
+    }
+    multi = FakeEntry({**FAKE_ACCOUNT, **first, const.CONF_DEVICES: [first, hood]})
+    flow = cf.ConfigFlow.async_get_options_flow(multi)
+    flow.hass = FakeHass3()
+    res = await flow.async_step_init()
+    check("15-5 多设备配置先进入设备选择", res["step_id"] == "select_device", res["step_id"])
+    res = await flow.async_step_select_device({"device_index": "1"})
+    check(
+        "15-6 选中第二台后进入它的配置页",
+        res["step_id"] == "init" and "厨房烟机" in res["placeholders"]["device"],
+        res.get("placeholders"),
+    )
+    res = await flow.async_step_init({const.CONF_CONTROL_MODE: MODE_CLOUD})
+    saved = multi.data.get(const.CONF_DEVICES) or []
+    check(
+        "15-7 保存只改第二台，第一台 IP 不受影响",
+        res["type"] == "create_entry"
+        and saved[0].get(const.CONF_DEVICE_IP) == HEATER[const.CONF_DEVICE_IP]
+        and saved[1].get(const.CONF_POWER_INDEX) == 1,
+        saved,
+    )
+
+    # 设备卡片名称后带型号
+    info = core.build_device_info(
+        {
+            const.CONF_DEVICE_ID: HEATER[const.CONF_DEVICE_ID],
+            const.CONF_ALIAS: HEATER[const.CONF_ALIAS],
+            const.CONF_DEVICE_TYPE: HEATER[const.CONF_DEVICE_TYPE],
+            const.CONF_MODEL: HEATER[const.CONF_MODEL],
+        }
+    )
+    check(
+        "15-8 设备名称后显示型号",
+        info.get("name") == f"{HEATER[const.CONF_ALIAS]}（{HEATER[const.CONF_MODEL]}）",
+        info.get("name"),
+    )
+
 
 # ================================================================ 汇总
 async def main():
@@ -2219,6 +2663,7 @@ async def main():
     await shared_account_tests()
     await shared_setup_tests()
     await setup_smoke_tests()
+    await account_entry_tests()
 
 
 asyncio.run(main())

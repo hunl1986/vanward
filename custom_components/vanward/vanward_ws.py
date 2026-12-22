@@ -405,6 +405,8 @@ _LIST_KEYS = (
 )
 # 设备号字段的不同写法
 _ID_KEYS = ("DeviceId", "DeviceID", "deviceId", "device_id", "DevId", "Id", "id")
+# 状态 / 心跳帧顶层设备号的写法
+_PAYLOAD_ID_KEYS = ("Id", "DeviceId", "DeviceID", "deviceId", "device_id", "id")
 # 别名字段的不同写法
 _ALIAS_KEYS = (
     "Alias",
@@ -462,6 +464,24 @@ def _extract_device_items(payload: Any, depth: int = 0) -> list[dict[str, Any]]:
     return items
 
 
+def _device_items(payload: Any) -> list[dict[str, Any]]:
+    """从响应里取设备列表；payload 本身就是单台设备时也要认出来."""
+    if not isinstance(payload, dict):
+        return []
+    items = _extract_device_items(payload)
+    if items:
+        return items
+    # 登录 / 设备列表接口有时直接返回设备对象（可能再包一层 Data），
+    # 不再给 Devices 数组。
+    if any(key in payload for key in _ID_KEYS):
+        return [payload]
+    for key in ("Data", "data"):
+        value = payload.get(key)
+        if isinstance(value, dict) and any(item in value for item in _ID_KEYS):
+            return [value]
+    return []
+
+
 def _status_list(value: Any) -> list[int]:
     """把 Status 统一成整数数组（兼容 list / JSON 串 / 逗号串）."""
     if isinstance(value, (list, tuple)):
@@ -487,7 +507,9 @@ def _status_list(value: Any) -> list[int]:
     result: list[int] = []
     for item in items:
         try:
-            result.append(int(item))
+            # 有些固件把状态写成 "1.0" / 2.9 这种浮点串；直接 int() 会失败，
+            # 这里先转 float 再取整，避免整个状态数组被 0 带偏。
+            result.append(int(float(item)))
         except (TypeError, ValueError, OverflowError):
             # 保留位置，避免 status_N 整体错位
             result.append(0)
@@ -626,7 +648,7 @@ async def async_fetch_devices(
                     raise VanwardConnectionError(
                         f"登录被拒绝：{payload.get('Msg') or payload.get('Code')}"
                     )
-                items = _extract_device_items(payload)
+                items = _device_items(payload)
                 if items and not dumped:
                     dumped = True
                     # 只打一次：万一还有设备没列出来，这两行日志能定位字段名
@@ -647,13 +669,21 @@ async def async_fetch_devices(
             raise VanwardConnectionError("等待设备列表超时") from err
         _LOGGER.warning("等待设备列表超时，但已收到 %s 台，先返回已有设备", len(raw_items))
     finally:
-        await ws.close()
+        # 关闭失败不能盖掉已经收到的设备列表
+        try:
+            await ws.close()
+        except Exception:  # noqa: BLE001
+            _LOGGER.debug("关闭临时设备列表 ws 失败", exc_info=True)
 
     if not raw_items:
         raise VanwardNoDeviceError("账号下没有找到设备")
 
-    usable = [device for device in devices if device.get(CONF_DEVICE_ID)]
-    missing = len(devices) - len(usable)
+    usable = _dedupe_devices([normalize_device(item) for item in raw_items])
+    missing = sum(
+        1
+        for item in raw_items
+        if not normalize_device(item).get(CONF_DEVICE_ID)
+    )
     if missing:
         _LOGGER.warning(
             "有 %s 台设备缺少设备号，已跳过；原始字段：%s",
@@ -986,7 +1016,7 @@ class VanwardWSClient:
                 return
             # 登录成功（哪怕这次响应里没带本设备）就重置退避并撤销离线判定
             self._mark_login_ok()
-            for item in _extract_device_items(payload):
+            for item in _device_items(payload):
                 device = normalize_device(item)
                 if device[CONF_DEVICE_ID] != self._device_id:
                     continue
@@ -1011,15 +1041,18 @@ class VanwardWSClient:
                 return
             _LOGGER.debug("登录响应里没有找到设备 %s（服务端可能分批下发）", self._device_id)
         elif opcode == OP_STATUS_REPORT:
-            if str(payload.get("Id") or "") != self._device_id:
+            if _first_str(payload, _PAYLOAD_ID_KEYS) != self._device_id:
                 return
-            status = payload.get("Status")
-            if isinstance(status, list) and status:
+            raw_status = payload.get("Status")
+            if raw_status in (None, ""):
+                raw_status = payload.get("status")
+            status = _status_list(raw_status)
+            if status:
                 self._online = True
                 self._mark_alive()
                 self._apply_read_status(status)
         elif opcode == OP_DEVICE_HEARTBEAT:
-            if str(payload.get("Id") or "") != self._device_id:
+            if _first_str(payload, _PAYLOAD_ID_KEYS) != self._device_id:
                 return
             self._online = True
             self._mark_alive()
@@ -1032,11 +1065,12 @@ class VanwardWSClient:
 
     def _apply_read_status(self, status: list[int]) -> None:
         """保存读状态 -> 换算写状态 -> 推给实体."""
-        try:
-            self._read_status = [int(value) for value in status]
-        except (TypeError, ValueError, OverflowError):
-            _LOGGER.warning("设备状态里有非数字，整帧已忽略：%s", status[:20])
+        # 复用 _status_list：单个浮点 / 空值只把该位补 0，不再整帧丢弃。
+        read = _status_list(status)
+        if not read:
+            _LOGGER.warning("设备状态为空或无法解析，整帧已忽略：%s", str(status)[:120])
             return
+        self._read_status = read
         self._write_status = self._build_write_status(self._read_status)
         self._dispatch_state()
 
@@ -1679,6 +1713,11 @@ class VanwardAccountSession:
 
     async def async_stop(self) -> None:
         """停止连接并从账号表里摘掉."""
+        # 先从账号表摘除，再等 task 退出：否则重载 / 快速重建时，
+        # 新 setup 可能拿到一个正在停止中的旧会话并复用它。
+        store = getattr(self.hass, "data", {}).get(ACCOUNT_SESSIONS_KEY, {})
+        if store.get(self.key) is self:
+            store.pop(self.key, None)
         self._stop = True
         task, self._task = self._task, None
         if task is not None:
@@ -1688,12 +1727,11 @@ class VanwardAccountSession:
             except asyncio.CancelledError:
                 pass
         await self._async_close()
-        store = getattr(self.hass, "data", {}).get(ACCOUNT_SESSIONS_KEY, {})
-        if store.get(self.key) is self:
-            store.pop(self.key, None)
 
     async def _async_close(self) -> None:
         """关掉当前 ws."""
+        # 连接一关就不再处于已登录状态，避免重连前实体仍显示「云端可用」。
+        self._login_ok = False
         ws, self._ws = self._ws, None
         if ws is not None:
             try:
@@ -1846,7 +1884,7 @@ class VanwardAccountSession:
                 str(device.get(CONF_DEVICE_ID) or ""): device
                 for device in self._devices
             }
-            for item in _extract_device_items(payload):
+            for item in _device_items(payload):
                 device = normalize_device(item)
                 if device.get(CONF_DEVICE_ID):
                     known[device[CONF_DEVICE_ID]] = device
@@ -1864,7 +1902,15 @@ class VanwardAccountSession:
             self._last_ok = time.monotonic()
 
         for client in list(self._members.values()):
-            client._handle_frame(raw)
+            # 单台设备解析异常不能冒泡终止整条账号连接，否则同账号下
+            # 其他设备会一起掉线。
+            try:
+                client._handle_frame(raw)
+            except Exception:  # noqa: BLE001
+                _LOGGER.exception(
+                    "设备 %s 处理云端帧失败（已跳过，连接继续）",
+                    getattr(client, "_device_id", "?"),
+                )
 
     async def async_send_payload(self, payload: dict[str, Any]) -> bool:
         """用账号连接发一帧 0x04."""
@@ -1900,7 +1946,7 @@ def async_get_account_session(
         or data.get(CONF_UUID)
         or data.get(CONF_DEVICE_ID)
         or "default"
-    )
+    ).strip()
     store = hass.data.setdefault(ACCOUNT_SESSIONS_KEY, {})
     session = store.get(key)
     if session is None:

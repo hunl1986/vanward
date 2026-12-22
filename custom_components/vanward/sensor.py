@@ -20,7 +20,7 @@ from homeassistant.helpers.entity import EntityCategory
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from homeassistant.helpers.dispatcher import async_dispatcher_connect
 
-from . import DOMAIN, entity_unique_id
+from . import DOMAIN, _is_lan_ip, entity_unique_id, iter_entry_devices
 from .const import (
     CONF_ALIAS,
     CONF_DEVICE_TYPE,
@@ -55,52 +55,56 @@ async def async_setup_entry(
     entry: ConfigEntry,
     async_add_entities: AddEntitiesCallback,
 ) -> None:
-    """Set up sensors，按设备品类分流."""
-    data = hass.data[DOMAIN][entry.entry_id]
-    if not data.get("is_water_heater", True):
-        entities = [
-            VanwardCloudStatusSensor(
-                hass,
-                entry.entry_id,
-                data["device_info"],
-                data["entry_data"],
+    """为账号条目下的每台设备创建传感器."""
+    entities = []
+    for device_key, data in iter_entry_devices(hass, entry):
+        entry_data = data["entry_data"]
+        if not data.get("is_water_heater", True):
+            entities.append(
+                VanwardCloudStatusSensor(
+                    hass,
+                    device_key,
+                    data["device_info"],
+                    entry_data,
+                )
             )
-        ]
-        profile = data.get("profile")
-        if profile is not None:
-            entities.extend(
-                ProfileSensor(hass, data, entry.entry_id, profile, item)
-                for item in profile.fields_for("sensor")
-            )
-        async_add_entities(entities)
-        return
+            profile = data.get("profile")
+            if profile is not None:
+                entities.extend(
+                    ProfileSensor(hass, data, device_key, profile, item)
+                    for item in profile.fields_for("sensor")
+                )
+            continue
 
-    args = (hass, entry.entry_id, data["device_info"], data["entry_data"])
-    entities = [
-        VanwardSwitchSensor(*args),
-        VanwardSetTempSensor(*args),
-        VanwardCurrentTempSensor(*args),
-        VanwardInletTempSensor(*args),
-        VanwardCruiseModeSensor(*args),
-        VanwardRealTimeWaterSensor(*args),
-        VanwardTotalWaterSensor(*args),
-        VanwardRealTimeGasSensor(*args),
-        VanwardTotalGasSensor(*args),
-        VanwardFanSensor(*args),
-        VanwardChannelSensor(*args, control_mode=data["control_mode"]),
-    ]
-    # 配了 MQTT 才显示这张「主题说明书」，挂在同一台设备下方便随时查
-    if data.get("mqtt_client") is not None:
-        entities.append(
-            VanwardMqttTopicSensor(
-                hass,
-                entry.entry_id,
-                data["device_info"],
-                data["entry_data"],
-                data.get("mqtt_topics") or {},
-            )
+        args = (hass, device_key, data["device_info"], entry_data)
+        entities.extend(
+            [
+                VanwardSwitchSensor(*args),
+                VanwardSetTempSensor(*args),
+                VanwardCurrentTempSensor(*args),
+                VanwardInletTempSensor(*args),
+                VanwardCruiseModeSensor(*args),
+                VanwardRealTimeWaterSensor(*args),
+                VanwardTotalWaterSensor(*args),
+                VanwardRealTimeGasSensor(*args),
+                VanwardTotalGasSensor(*args),
+                VanwardFanSensor(*args),
+                VanwardChannelSensor(*args, control_mode=data["control_mode"]),
+            ]
         )
-    async_add_entities(entities)
+        # 配了 MQTT 才显示这张「主题说明书」，挂在同一台设备下方便随时查
+        if data.get("mqtt_client") is not None:
+            entities.append(
+                VanwardMqttTopicSensor(
+                    hass,
+                    device_key,
+                    data["device_info"],
+                    entry_data,
+                    data.get("mqtt_topics") or {},
+                )
+            )
+    if entities:
+        async_add_entities(entities)
 
 
 class VanwardBaseSensor(SensorEntity):
@@ -369,7 +373,13 @@ class VanwardFanSensor(VanwardBaseSensor):
 
 
 class VanwardChannelSensor(VanwardBaseSensor):
-    """控制通道诊断（本地 / 云端）."""
+    """控制通道诊断（本地 / 云端）.
+
+    这里显示的是条目里保存的「控制方式」，不是最近一帧状态来自哪条通道。
+    云端控制但填了 IP / fId 时，集成仍会开本地 UDP 只做状态补充，状态帧
+    的 source 会是 local；如果让 source 覆盖控制方式，界面就会在切到云端后
+    很快跳回「本地控制」，看起来像切换失败。
+    """
 
     _attr_name = "控制通道"
     _attr_icon = "mdi:lan-connect"
@@ -382,12 +392,19 @@ class VanwardChannelSensor(VanwardBaseSensor):
         self._attr_native_value = "本地控制" if self._local_mode else "云端控制"
         entry_data = args[3] if len(args) > 3 else {}
         self._entry_data = entry_data
+        self._state_source = ""
 
     @property
     def extra_state_attributes(self):
-        """把 IP / fId 一并显示，方便排查本地通道."""
+        """把 IP / fId、配置方式与最近状态来源一并显示."""
+        has_local_identity = bool(self._entry_data.get(CONF_FID)) or _is_lan_ip(
+            str(self._entry_data.get(CONF_DEVICE_IP) or "")
+        )
         attrs = {
             "control_mode": "local" if self._local_mode else "cloud",
+            "state_source": self._state_source or "未知",
+            # 云端控制下仍可能用本地 UDP 补充状态，这不是控制方式被切回本地
+            "local_state_supplement": (not self._local_mode) and has_local_identity,
             "device_ip": self._entry_data.get(CONF_DEVICE_IP) or "",
             "fid": self._entry_data.get(CONF_FID) or "",
         }
@@ -395,9 +412,10 @@ class VanwardChannelSensor(VanwardBaseSensor):
 
     @callback
     def _handle_state_update(self, state: dict) -> None:
+        """只更新「最近状态来源」属性，不覆盖条目里配置的控制方式."""
         source = state.get("source")
-        if source:
-            self._attr_native_value = "本地控制" if source == "local" else "云端控制"
+        if source and source != self._state_source:
+            self._state_source = source
             self.async_write_ha_state()
 
 
@@ -513,6 +531,7 @@ class VanwardCloudStatusSensor(SensorEntity):
     @callback
     def _handle_state_update(self, state: dict) -> None:
         """保存原始数组并刷新；允许只带 online 的离线通知."""
+        changed = False
         raw = state.get("raw")
         if isinstance(raw, list) and raw:
             values: list[int] = []
@@ -526,10 +545,18 @@ class VanwardCloudStatusSensor(SensorEntity):
                 except (ValueError, OverflowError):
                     # NaN / inf 之类的异常数值按 0 展示，别让传感器整个报错
                     values.append(0)
-            self._raw = values
+            if values != self._raw:
+                self._raw = values
+                changed = True
         if "online" in state:
-            self._online = bool(state.get("online"))
+            online = bool(state.get("online"))
+            if online != self._online:
+                changed = True
+            self._online = online
             self._attr_native_value = "在线" if self._online else "离线"
+        # 以前只在收到 online 时刷新，纯 raw 变化（同一条连接内设备上报）
+        # 会让 status_N 属性一直停在旧值。
+        if changed:
             self.async_write_ha_state()
 
     @property

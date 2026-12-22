@@ -10,7 +10,7 @@ from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 
-from . import DOMAIN
+from . import iter_entry_devices
 from .profile_entities import ProfileNumber
 
 _LOGGER = logging.getLogger(__name__)
@@ -21,17 +21,20 @@ async def async_setup_entry(
     entry: ConfigEntry,
     async_add_entities: AddEntitiesCallback,
 ) -> None:
-    """Set up profile numbers."""
-    data = hass.data[DOMAIN][entry.entry_id]
-    if data.get("is_water_heater", True):
-        return
-    profile = data.get("profile")
-    if profile is None:
-        return
-    fields = profile.fields_for("number")
-    if not fields:
-        return
-    _LOGGER.info("按档案 %s 创建 %s 个数值实体", profile.id, len(fields))
-    async_add_entities(
-        [ProfileNumber(hass, data, entry.entry_id, profile, item) for item in fields]
-    )
+    """为账号条目下每台带档案的设备创建数值实体."""
+    entities = []
+    for device_key, data in iter_entry_devices(hass, entry):
+        if data.get("is_water_heater", True):
+            continue
+        profile = data.get("profile")
+        if profile is None:
+            continue
+        fields = profile.fields_for("number")
+        if not fields:
+            continue
+        _LOGGER.info("按档案 %s 创建 %s 个数值实体", profile.id, len(fields))
+        entities.extend(
+            ProfileNumber(hass, data, device_key, profile, item) for item in fields
+        )
+    if entities:
+        async_add_entities(entities)

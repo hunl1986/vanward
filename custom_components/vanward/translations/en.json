@@ -1,9 +1,11 @@
 {
     "config": {
         "abort": {
-            "already_configured": "This device has already been added",
+            "already_configured": "This account already has every device configured",
             "no_new_device": "No new device to add. Every device on this Vanward account is already configured.",
-            "account_not_ready": "The Vanward account connection is still starting. Try again in a few seconds; this wizard will not log in again and kick your existing devices offline."
+            "account_not_ready": "The Vanward account connection is still starting. Try again in a few seconds; this wizard will not log in again and kick your existing devices offline.",
+            "device_added": "{device} was added to the existing Vanward account entry",
+            "device_exists": "This device is already in the Vanward account entry"
         },
         "error": {
             "invalid_mobile": "Invalid mobile number, 11 digits required",
@@ -16,6 +18,7 @@
             "invalid_ip": "Invalid IPv4 address, e.g. 192.168.1.11",
             "select_or_ip": "Pick one of the detected water heaters, or enter its IP manually.",
             "local_no_response": "The water heater did not answer on port 7799. Check that the wired controller is bound and that Home Assistant is on the same network. Tick 'save anyway' to continue.",
+            "device_exists": "This device is already in the Vanward account entry",
             "unknown": "Unexpected error: {error_msg}"
         },
         "step": {
@@ -64,38 +67,6 @@
                     "mqtt_tls": "Use TLS (usually port 8883)"
                 }
             }
-        }
-    },
-    "options": {
-        "step": {
-            "init": {
-                "title": "Control channel",
-                "description": "Device: {device}\nCurrent channel: {current} (local IP: {ip})\n\nCloud: over the Vanward cloud, works remotely, refreshes in about 1 s.\nLocal: over LAN UDP 7799, responds in about 0.5 s, requires a bound wired controller.{heaters_only}{power_help}",
-                "data": {
-                    "control_mode": "Control channel",
-                    "reprobe": "Re-probe local IP (only when the IP changed)",
-                    "power_index": "Power index in the status array",
-                    "power_on_value": "Value when on",
-                    "power_off_value": "Value when off"
-                }
-            },
-            "local_ip": {
-                "title": "Local control · confirm water heater IP",
-                "description": "Device: {device}\n\n{found}\n\nPick the water heater from the detected list (its IP / fId are filled in automatically), or enter the IP manually. Submit to apply; the integration reloads with the new channel right away.",
-                "data": {
-                    "picked_device": "Detected water heater",
-                    "device_ip": "Water heater IP",
-                    "fid": "fId (optional)",
-                    "force": "Save anyway if no response"
-                }
-            }
-        },
-        "error": {
-            "local_water_heater_only": "Local control is only available for water heaters. Pick cloud control for this device.",
-            "invalid_ip": "Invalid IPv4 address, e.g. 192.168.1.11",
-            "select_or_ip": "Pick one of the detected water heaters, or enter its IP manually.",
-            "local_no_response": "The water heater did not answer on port 7799. Check that the wired controller is bound and that Home Assistant is on the same network. Tick 'save anyway' to continue.",
-            "unknown": "Unexpected error, check the Home Assistant log"
         }
     },
     "entity": {
@@ -154,6 +125,49 @@
             }
         }
     },
+    "options": {
+        "abort": {
+            "device_missing": "No device found in this Vanward account entry"
+        },
+        "step": {
+            "select_device": {
+                "title": "Select device",
+                "description": "This Vanward account entry has {count} devices. Pick the one you want to configure; later pages only change that device.",
+                "data": {
+                    "device_index": "Device"
+                }
+            },
+            "init": {
+                "title": "Control channel",
+                "description": "Device: {device}\nCurrent channel: {current} (local IP: {ip})\n\nCloud: over the Vanward cloud, works remotely, refreshes in about 1 s.\nLocal: over LAN UDP 7799, responds in about 0.5 s, requires a bound wired controller.{heaters_only}{power_help}",
+                "data": {
+                    "control_mode": "Control channel",
+                    "reprobe": "Re-probe local IP (only when the IP changed)",
+                    "power_index": "Power index in the status array",
+                    "power_on_value": "Value when on",
+                    "power_off_value": "Value when off"
+                }
+            },
+            "local_ip": {
+                "title": "Local control · confirm water heater IP",
+                "description": "Device: {device}\n\n{found}\n\nPick the water heater from the detected list (its IP / fId are filled in automatically), or enter the IP manually. Submit to apply; the integration reloads with the new channel right away.",
+                "data": {
+                    "picked_device": "Detected water heater",
+                    "device_ip": "Water heater IP",
+                    "fid": "fId (optional)",
+                    "force": "Save anyway if no response"
+                }
+            }
+        },
+        "error": {
+            "local_water_heater_only": "Local control is only available for water heaters. Pick cloud control for this device.",
+            "power_values_same": "Power-on value and power-off value cannot be the same, otherwise the switch cannot turn off.",
+            "invalid_ip": "Invalid IPv4 address, e.g. 192.168.1.11",
+            "select_or_ip": "Pick one of the detected water heaters, or enter its IP manually.",
+            "local_no_response": "The water heater did not answer on port 7799. Check that the wired controller is bound and that Home Assistant is on the same network. Tick 'save anyway' to continue.",
+            "unknown": "Unexpected error, check the Home Assistant log"
+        }
+    },
     "services": {
         "set_status": {
             "name": "Set cloud status",
@@ -161,7 +175,7 @@
             "fields": {
                 "entry_id": {
                     "name": "Config entry ID",
-                    "description": "Target a single config entry. When neither this nor device_id is set, only non-water-heater devices are written."
+                    "description": "Target an account entry; every non-water-heater device in that account is written. Use device_id when the account has more than one. When neither this nor device_id is set, only non-water-heater devices are written."
                 },
                 "device_id": {
                     "name": "Device ID",

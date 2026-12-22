@@ -10,6 +10,10 @@
                    也可以手动填写；
 4. ``mqtt``      ：MQTT 服务器设置（原来的界面），留空跳过；仅热水器需要。
 
+1.4.1 起一个配置条目对应一个手机号（标题 ``万和智能（手机号）``），
+设备列表保存在 ``data["devices"]``；再次添加同一账号的设备时追加到原条目，
+不再新建同标题条目。
+
 非热水器设备（油烟机、灶具、净水器等）只走云端：不做本地控制，
 添加后由实体把云端状态数组原样展示出来。
 
@@ -48,6 +52,7 @@ from .const import (
     CONF_DEVICE_ID,
     CONF_DEVICE_IP,
     CONF_DEVICE_TYPE,
+    CONF_DEVICES,
     CONF_FID,
     CONF_IS_WATER_HEATER,
     CONF_MODEL,
@@ -70,6 +75,7 @@ from .const import (
     DOMAIN,
     mask_mobile,
 )
+
 from homeassistant.helpers.selector import (
     SelectOptionDict,
     SelectSelector,
@@ -90,6 +96,49 @@ from .vanward_ws import (
 )
 
 _LOGGER = logging.getLogger(__name__)
+
+_ACCOUNT_KEYS = (
+    CONF_MOBILE,
+    CONF_ACCOUNT_PASSWORD,
+    CONF_UUID,
+    CONF_TOKEN,
+    CONF_WS_DOMAIN,
+)
+
+
+def _entry_devices(entry_data: dict[str, Any]) -> list[dict[str, Any]]:
+    """读取条目下的设备列表，旧单设备条目包装成 1 台."""
+    devices = entry_data.get(CONF_DEVICES)
+    if isinstance(devices, list) and devices:
+        return [dict(item) for item in devices if isinstance(item, dict)]
+    legacy = {
+        key: value
+        for key, value in entry_data.items()
+        if key not in _ACCOUNT_KEYS and key != CONF_DEVICES
+    }
+    return [legacy] if legacy.get(CONF_DEVICE_ID) else []
+
+
+def _account_device_count(info: dict[str, Any]) -> int:
+    """账号下实际设备数（同一账号可能还有 1.4.0 的多条旧条目）."""
+    total = 0
+    for entry in info.get("entries") or []:
+        total += len(_entry_devices(getattr(entry, "data", {}) or {}))
+    if total:
+        return total
+    return len(_entry_devices(info.get("entry_data") or {}))
+
+
+async def _async_reload_entry(hass, entry_id: str) -> None:
+    """后台重载条目；失败只记日志，避免产生未处理 task 异常."""
+    try:
+        await hass.config_entries.async_reload(entry_id)
+    except Exception:  # noqa: BLE001 - 重载失败不应打断配置流程
+        _LOGGER.exception("条目重载失败：%s", entry_id)
+
+
+def _schedule_reload(hass, entry_id: str) -> None:
+    hass.async_create_task(_async_reload_entry(hass, entry_id))
 
 _MOBILE_RE = re.compile(r"^1\d{10}$")
 _IPV4_RE = re.compile(r"^\d{1,3}(\.\d{1,3}){3}$")
@@ -154,7 +203,7 @@ def _user_schema(mobile: str = "") -> vol.Schema:
 def _account_schema(accounts: dict[str, dict[str, Any]]) -> vol.Schema:
     """已有多个万和账号时，让用户选一个复用登录信息."""
     options = {
-        mobile: f"{mobile}（已添加 {len(info['entries'])} 台设备）"
+        mobile: f"{mobile}（已添加 {_account_device_count(info)} 台设备）"
         for mobile, info in accounts.items()
     }
     options["__new_account__"] = "➕ 使用其它万和账号登录"
@@ -166,7 +215,9 @@ def _device_schema(
 ) -> vol.Schema:
     """第 2 屏：设备下拉 + 底部控制通道选择（不给默认设备，必须手动选）."""
     options = {
-        device[CONF_DEVICE_ID]: _device_label(device) for device in devices
+        str(device.get(CONF_DEVICE_ID)): _device_label(device)
+        for device in devices
+        if device.get(CONF_DEVICE_ID)
     }
     if allow_new_account:
         # 已有账号默认复用登录；想添加另一个万和账号时从这里回登录屏
@@ -246,11 +297,20 @@ def _resolve_local_input(
     typed_fid = str(user_input.get(CONF_FID) or "").strip()
     if picked and picked != _PICK_MANUAL:
         pick_ip, pick_fid = _parse_pick(picked)
-        changed_ip = bool(typed_ip and default_ip and typed_ip != default_ip)
-        changed_fid = bool(typed_fid and default_fid and typed_fid != default_fid)
-        if (changed_ip and typed_ip != pick_ip) or (
-            changed_fid and typed_fid != pick_fid
-        ):
+        # 页面本来没有默认值时，输入框里显示的就是下拉框选中的值；
+        # 只有用户把它改成了别的值才算手动修改。不能因为 default_ip 为空
+        # 就忽略用户手填的 IP / fId。
+        changed_ip = bool(
+            typed_ip and typed_ip != pick_ip and typed_ip != default_ip
+        )
+        changed_fid = bool(
+            typed_fid and typed_fid != pick_fid and typed_fid != default_fid
+        )
+        if changed_ip:
+            # 手改 IP 但没改 fId 时，原来的 fId 属于另一台设备，继续带上会让
+            # 本地客户端按错 fId 过滤、永远收不到状态；留空让运行时重新识别。
+            return typed_ip, typed_fid if changed_fid else "", _PICK_MANUAL
+        if changed_fid:
             return typed_ip, typed_fid, _PICK_MANUAL
         return pick_ip, pick_fid, picked
     return typed_ip, typed_fid, _PICK_MANUAL
@@ -430,7 +490,7 @@ async def _async_validate_mqtt(hass: HomeAssistant, data: dict[str, Any]) -> Non
 class ConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
     """Handle a config flow for Vanward Water Heater."""
 
-    VERSION = 4
+    VERSION = 5
 
     def __init__(self) -> None:
         """初始化向导缓存."""
@@ -445,6 +505,7 @@ class ConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
         self._scan: list[dict[str, Any]] | None = None
         self._probe_note = ""
         self._ambiguous_scan = False
+        self._existing_entry = None
 
     # -------------------------------------------------------------- 第 1 屏：登录
     async def async_step_user(
@@ -505,11 +566,21 @@ class ConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                 else:
                     self._account = {**account, CONF_ACCOUNT_PASSWORD: password}
                     self._devices = list(devices)
+                    self._existing_entry = self._entry_for_mobile(mobile)
+                    configured = self._configured_device_ids()
+                    self._devices = [
+                        device
+                        for device in self._devices
+                        if str(device.get(CONF_DEVICE_ID) or "") not in configured
+                    ]
+                    if not self._devices:
+                        return self.async_abort(reason="already_configured")
                     _LOGGER.info(
-                        "万和账号 %s 登录成功：云端共 %s 台设备（热水器 %s 台）",
+                        "万和账号 %s 登录成功：云端共 %s 台设备（热水器 %s 台），待添加 %s 台",
                         mask_mobile(mobile),
                         len(devices),
                         sum(1 for device in devices if is_water_heater(device)),
+                        len(self._devices),
                     )
                     self._scan = None
                     return await self.async_step_device()
@@ -543,7 +614,7 @@ class ConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
         )
 
     def _existing_accounts(self) -> dict[str, dict[str, Any]]:
-        """收集已有云端条目的账号信息（手机号 -> 条目数据）."""
+        """收集已有账号条目（手机号 -> 条目数据）."""
         accounts: dict[str, dict[str, Any]] = {}
         entries = getattr(self.hass, "config_entries", None)
         if entries is None or not hasattr(entries, "async_entries"):
@@ -551,10 +622,10 @@ class ConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
         for entry in entries.async_entries(DOMAIN):
             data = entry.data
             mobile = str(data.get(CONF_MOBILE) or "").strip()
-            if not mobile or not data.get(CONF_DEVICE_ID):
+            if not mobile:
                 continue
             info = accounts.setdefault(
-                mobile, {"entry_data": dict(data), "entries": []}
+                mobile, {"entry_data": dict(data), "entries": [], "entry": entry}
             )
             # 同一账号多条条目时，后来的条目可能补过密码 / token / uuid；
             # 用非空值覆盖，避免拿到第一条缺凭据的旧数据导致复用登录失败。
@@ -564,22 +635,35 @@ class ConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
             info["entries"].append(entry)
         return accounts
 
+    def _entry_for_mobile(self, mobile: str):
+        """按手机号找已有账号条目，用于把新设备追加进去."""
+        entries = getattr(self.hass, "config_entries", None)
+        if entries is None or not hasattr(entries, "async_entries"):
+            return None
+        for entry in entries.async_entries(DOMAIN):
+            if str(entry.data.get(CONF_MOBILE) or "").strip() == mobile:
+                return entry
+        return None
+
     def _configured_device_ids(self) -> set[str]:
-        """已经添加过的设备号，设备列表里要排除掉，避免重复条目."""
+        """已经添加过的设备号，设备列表里要排除掉，避免重复."""
         entries = getattr(self.hass, "config_entries", None)
         if entries is None or not hasattr(entries, "async_entries"):
             return set()
-        return {
-            str(entry.data.get(CONF_DEVICE_ID) or "")
-            for entry in entries.async_entries(DOMAIN)
-        } - {""}
+        configured: set[str] = set()
+        for entry in entries.async_entries(DOMAIN):
+            for device in _entry_devices(entry.data):
+                device_id = str(device.get(CONF_DEVICE_ID) or "")
+                if device_id:
+                    configured.add(device_id)
+        return configured
 
     async def _async_reuse_account(self, info: dict[str, Any]) -> FlowResult:
         """用已有条目的登录信息拉设备列表，跳过账号密码屏."""
         entry_data = info["entry_data"]
+        self._existing_entry = info.get("entry")
         mobile = str(entry_data.get(CONF_MOBILE) or "")
         password = str(entry_data.get(CONF_ACCOUNT_PASSWORD) or "")
-        device_id = str(entry_data.get(CONF_DEVICE_ID) or "")
         devices: list[dict[str, Any]] = []
         error_key = "cannot_connect"
         error_text = ""
@@ -620,6 +704,7 @@ class ConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                 return self.async_show_form(
                     step_id="account",
                     data_schema=_account_schema(self._existing_accounts()),
+                    errors={"base": "account_not_ready"},
                 )
 
         if not devices and entry_data.get(CONF_UUID) and entry_data.get(CONF_TOKEN):
@@ -697,9 +782,9 @@ class ConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
         self._devices = new_devices
         self._scan = None
         _LOGGER.info(
-            "复用账号 %s（已有设备 %s）：待添加 %s 台",
+            "复用账号 %s（条目已有 %s 台设备）：待添加 %s 台",
             mask_mobile(mobile),
-            device_id[-6:],
+            len(_entry_devices(entry_data)),
             len(new_devices),
         )
         return await self.async_step_device()
@@ -723,7 +808,11 @@ class ConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                 return await self.async_step_user()
             mode = str(user_input.get(CONF_CONTROL_MODE) or CONTROL_MODE_CLOUD)
             device = next(
-                (item for item in self._devices if item[CONF_DEVICE_ID] == device_id),
+                (
+                    item
+                    for item in self._devices
+                    if str(item.get(CONF_DEVICE_ID) or "") == device_id
+                ),
                 None,
             )
             if device is None:
@@ -734,9 +823,19 @@ class ConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                 errors[CONF_CONTROL_MODE] = "local_water_heater_only"
 
             if not errors:
-                await self.async_set_unique_id(device_id)
-                self._abort_if_unique_id_configured()
+                if self._existing_entry is not None:
+                    # 追加到已有账号条目：不能再用设备号做 unique_id，
+                    # 否则 HA 会在进入创建前就以「已配置」中止。
+                    if device_id in self._configured_device_ids():
+                        errors["base"] = "device_exists"
+                else:
+                    # 一个手机号只允许一个账号条目
+                    await self.async_set_unique_id(
+                        f"account:{self._account.get(CONF_MOBILE, '')}"
+                    )
+                    self._abort_if_unique_id_configured()
 
+            if not errors:
                 self._device = device
                 self._control_mode = mode
                 _LOGGER.info(
@@ -900,14 +999,14 @@ class ConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
 
     # -------------------------------------------------------------- 创建条目
     def _async_create_entry(self, mqtt_data: dict[str, Any]) -> FlowResult:
-        """账号 + 设备 + 控制方式 + MQTT 全部写进配置条目."""
+        """把设备写进账号条目；已有账号则追加，不新建条目."""
         device = self._device
         water_heater = is_water_heater(device)
         mode = self._control_mode
         if not water_heater:
             mode = CONTROL_MODE_CLOUD
-        data = {
-            **self._account,
+
+        device_data: dict[str, Any] = {
             CONF_DEVICE_ID: device.get(CONF_DEVICE_ID, ""),
             CONF_ALIAS: device.get(CONF_ALIAS, ""),
             CONF_MODEL: device.get(CONF_MODEL, ""),
@@ -922,19 +1021,61 @@ class ConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
         }
         if not water_heater:
             # 非热水器：先给一组「电源」默认映射，可在「配置」里改
-            data.setdefault(CONF_POWER_INDEX, DEFAULT_POWER_INDEX)
-            data.setdefault(CONF_POWER_ON_VALUE, DEFAULT_POWER_ON_VALUE)
-            data.setdefault(CONF_POWER_OFF_VALUE, DEFAULT_POWER_OFF_VALUE)
-        title = (
+            device_data.setdefault(CONF_POWER_INDEX, DEFAULT_POWER_INDEX)
+            device_data.setdefault(CONF_POWER_ON_VALUE, DEFAULT_POWER_ON_VALUE)
+            device_data.setdefault(CONF_POWER_OFF_VALUE, DEFAULT_POWER_OFF_VALUE)
+
+        label = (
             str(device.get(CONF_ALIAS) or "").strip()
-            or str(mqtt_data.get(CONF_NAME) or "").strip()
             or str(device.get(CONF_MODEL) or "").strip()
             or str(device_kind(device) or "").strip()
-            or "万和热水器"
+            or "万和设备"
         )
+
+        if self._existing_entry is not None:
+            entry = self._existing_entry
+            data = dict(entry.data)
+            # 登录 / 复用账号时可能刷新过 token、uuid 或 ws_domain，
+            # 追加设备要把新凭据一起写回，否则旧凭据过期后整条账号都连不上。
+            data.update(
+                {
+                    key: value
+                    for key, value in self._account.items()
+                    if key in _ACCOUNT_KEYS and value not in (None, "")
+                }
+            )
+            devices = _entry_devices(data)
+            if any(
+                str(item.get(CONF_DEVICE_ID) or "")
+                == str(device_data.get(CONF_DEVICE_ID) or "")
+                for item in devices
+            ):
+                return self.async_abort(reason="device_exists")
+            devices.append(device_data)
+            data[CONF_DEVICES] = devices
+            self.hass.config_entries.async_update_entry(entry, data=data, version=5)
+            _schedule_reload(self.hass, entry.entry_id)
+            _LOGGER.info(
+                "设备已追加到账号条目 %s：%s｜%s",
+                entry.title,
+                label,
+                "本地控制" if mode == CONTROL_MODE_LOCAL else "云端控制",
+            )
+            return self.async_abort(
+                reason="device_added", description_placeholders={"device": label}
+            )
+
+        data = {
+            **self._account,
+            **device_data,
+            # 顶层保留第一台设备的镜像，兼容旧代码 / 旧测试
+            CONF_DEVICES: [device_data],
+        }
+        title = f"万和智能（{self._account.get(CONF_MOBILE, '')}）"
         _LOGGER.info(
-            "配置完成：%s｜%s｜%s",
+            "账号条目创建完成：%s｜%s｜%s｜%s",
             title,
+            label,
             "本地控制" if mode == CONTROL_MODE_LOCAL else "云端控制",
             f"MQTT {mqtt_data.get(CONF_HOST)}:{mqtt_data.get(CONF_PORT)}"
             if mqtt_data.get(CONF_HOST)
@@ -958,20 +1099,73 @@ class VanwardOptionsFlow(config_entries.OptionsFlow):
         self._scan: list[dict[str, Any]] | None = None
         self._probe_note = ""
         self._ambiguous_scan = False
+        self._selected_index: int | None = None
 
     @property
     def entry(self):
         """当前配置条目."""
         return getattr(self, "config_entry", None) or self._entry_fallback
 
+    def _devices(self) -> list[dict[str, Any]]:
+        """账号条目下的全部设备."""
+        entry = self.entry
+        if entry is None:
+            return []
+        return _entry_devices(entry.data)
+
+    def _device_index(self) -> int:
+        """当前正在编辑的设备下标."""
+        devices = self._devices()
+        if self._selected_index is None or not (0 <= self._selected_index < len(devices)):
+            return 0
+        return self._selected_index
+
+    def _device_data(self) -> dict[str, Any]:
+        """当前正在编辑的设备数据."""
+        devices = self._devices()
+        return dict(devices[self._device_index()]) if devices else {}
+
+    async def async_step_select_device(
+        self, user_input: dict[str, Any] | None = None
+    ) -> FlowResult:
+        """账号下有多台设备时先选一台再配置."""
+        devices = self._devices()
+        if not devices:
+            return self.async_abort(reason="device_missing")
+        if user_input is not None:
+            try:
+                index = int(user_input.get("device_index", 0))
+            except (TypeError, ValueError):
+                index = 0
+            if 0 <= index < len(devices):
+                self._selected_index = index
+                return await self.async_step_init()
+        choices = {
+            str(index): _entry_label(device)
+            for index, device in enumerate(devices)
+        }
+        return self.async_show_form(
+            step_id="select_device",
+            data_schema=vol.Schema(
+                {vol.Required("device_index", default="0"): vol.In(choices)}
+            ),
+            description_placeholders={"count": str(len(devices))},
+        )
+
     async def async_step_init(
         self, user_input: dict[str, Any] | None = None
     ) -> FlowResult:
         """第 1 步：选云端 / 本地."""
-        entry = self.entry
-        data = entry.data
-        is_wh = bool(data.get(CONF_IS_WATER_HEATER, True))
+        if not self._devices():
+            return self.async_abort(reason="device_missing")
+        if len(self._devices()) > 1 and self._selected_index is None:
+            return await self.async_step_select_device()
+        data = self._device_data()
+        is_wh = bool(data.get(CONF_IS_WATER_HEATER, is_water_heater(data)))
         current = str(data.get(CONF_CONTROL_MODE) or CONTROL_MODE_CLOUD)
+        if not is_wh and current != CONTROL_MODE_CLOUD:
+            # 非热水器只有云端选项，默认值必须落在可选项里。
+            current = CONTROL_MODE_CLOUD
         errors: dict[str, str] = {}
 
         power_extra: dict[str, int] = {}
@@ -984,16 +1178,27 @@ class VanwardOptionsFlow(config_entries.OptionsFlow):
                 errors[CONF_CONTROL_MODE] = "local_water_heater_only"
             if not is_wh:
                 power_extra = {
-                    CONF_POWER_INDEX: _clamp(
-                        user_input.get(CONF_POWER_INDEX, DEFAULT_POWER_INDEX), 0, 63
+                    CONF_POWER_INDEX: _safe_int(
+                        user_input.get(CONF_POWER_INDEX), DEFAULT_POWER_INDEX, 0, 63
                     ),
-                    CONF_POWER_ON_VALUE: _clamp(
-                        user_input.get(CONF_POWER_ON_VALUE, DEFAULT_POWER_ON_VALUE), 0, 255
+                    CONF_POWER_ON_VALUE: _safe_int(
+                        user_input.get(CONF_POWER_ON_VALUE),
+                        DEFAULT_POWER_ON_VALUE,
+                        0,
+                        255,
                     ),
-                    CONF_POWER_OFF_VALUE: _clamp(
-                        user_input.get(CONF_POWER_OFF_VALUE, DEFAULT_POWER_OFF_VALUE), 0, 255
+                    CONF_POWER_OFF_VALUE: _safe_int(
+                        user_input.get(CONF_POWER_OFF_VALUE),
+                        DEFAULT_POWER_OFF_VALUE,
+                        0,
+                        255,
                     ),
                 }
+                if (
+                    power_extra[CONF_POWER_ON_VALUE]
+                    == power_extra[CONF_POWER_OFF_VALUE]
+                ):
+                    errors[CONF_POWER_OFF_VALUE] = "power_values_same"
             if not errors:
                 if mode == CONTROL_MODE_LOCAL:
                     # 条目里已经保存过 IP / fId 时直接复用，不再重新探测。
@@ -1031,19 +1236,31 @@ class VanwardOptionsFlow(config_entries.OptionsFlow):
             fields[
                 vol.Optional(
                     CONF_POWER_INDEX,
-                    default=int(data.get(CONF_POWER_INDEX, DEFAULT_POWER_INDEX)),
+                    default=_safe_int(
+                        data.get(CONF_POWER_INDEX), DEFAULT_POWER_INDEX, 0, 63
+                    ),
                 )
             ] = int
             fields[
                 vol.Optional(
                     CONF_POWER_ON_VALUE,
-                    default=int(data.get(CONF_POWER_ON_VALUE, DEFAULT_POWER_ON_VALUE)),
+                    default=_safe_int(
+                        data.get(CONF_POWER_ON_VALUE),
+                        DEFAULT_POWER_ON_VALUE,
+                        0,
+                        255,
+                    ),
                 )
             ] = int
             fields[
                 vol.Optional(
                     CONF_POWER_OFF_VALUE,
-                    default=int(data.get(CONF_POWER_OFF_VALUE, DEFAULT_POWER_OFF_VALUE)),
+                    default=_safe_int(
+                        data.get(CONF_POWER_OFF_VALUE),
+                        DEFAULT_POWER_OFF_VALUE,
+                        0,
+                        255,
+                    ),
                 )
             ] = int
         schema = vol.Schema(fields)
@@ -1066,8 +1283,7 @@ class VanwardOptionsFlow(config_entries.OptionsFlow):
         self, user_input: dict[str, Any] | None = None
     ) -> FlowResult:
         """第 2 步（仅本地）：重新探测并确认热水器 IP."""
-        entry = self.entry
-        data = entry.data
+        data = self._device_data()
         errors: dict[str, str] = {}
 
         guess_ip = str(data.get(CONF_DEVICE_IP) or "").strip()
@@ -1152,21 +1368,35 @@ class VanwardOptionsFlow(config_entries.OptionsFlow):
         fid: str,
         extra: dict[str, int] | None = None,
     ) -> FlowResult:
-        """写回配置条目并重载集成，让新通道立即生效."""
+        """写回选中设备并重载集成，让新通道立即生效."""
         entry = self.entry
+        index = self._device_index()
         data = dict(entry.data)
-        data[CONF_CONTROL_MODE] = mode
-        data[CONF_DEVICE_IP] = ip or ""
-        data[CONF_FID] = fid or ""
+        devices = _entry_devices(data)
+        if not devices:
+            return self.async_abort(reason="device_missing")
+
+        device = dict(devices[index])
+        device[CONF_CONTROL_MODE] = mode
+        device[CONF_DEVICE_IP] = ip or ""
+        device[CONF_FID] = fid or ""
         if extra:
-            data.update(extra)
+            device.update(extra)
+        devices[index] = device
+        data[CONF_DEVICES] = devices
+        if index == 0:
+            # 顶层字段是第一台设备的镜像，保持同步
+            data[CONF_CONTROL_MODE] = mode
+            data[CONF_DEVICE_IP] = ip or ""
+            data[CONF_FID] = fid or ""
+            if extra:
+                data.update(extra)
         self.hass.config_entries.async_update_entry(entry, data=data)
-        self.hass.async_create_task(
-            self.hass.config_entries.async_reload(entry.entry_id)
-        )
+        _schedule_reload(self.hass, entry.entry_id)
         _LOGGER.info(
-            "控制方式已更新：%s｜%s｜IP %s",
+            "控制方式已更新：%s｜%s｜%s｜IP %s",
             entry.title,
+            _entry_label(device),
             "本地控制" if mode == CONTROL_MODE_LOCAL else "云端控制",
             ip or "未填写",
         )
@@ -1179,6 +1409,15 @@ def _entry_label(data: dict[str, Any]) -> str:
     kind = str(data.get(CONF_DEVICE_TYPE) or "").strip() or "未知类型"
     model = str(data.get(CONF_MODEL) or "").strip() or "未知型号"
     return f"{alias}｜{kind}｜{model}"
+
+
+def _safe_int(value: Any, default: int, low: int, high: int) -> int:
+    """把可能缺失 / 脏的配置值转成整数，失败时用默认值并收进区间."""
+    try:
+        number = int(value)
+    except (TypeError, ValueError, OverflowError):
+        number = default
+    return max(low, min(high, number))
 
 
 def _clamp(value: Any, low: int, high: int) -> int:
@@ -1224,4 +1463,5 @@ def _describe_found(found: list[dict[str, Any]] | None, note: str) -> str:
     if note:
         lines.extend(["", note])
     return "\n".join(lines)
+
 

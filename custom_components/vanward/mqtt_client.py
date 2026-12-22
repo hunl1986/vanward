@@ -1,6 +1,7 @@
 """MQTT Client for Vanward Water Heater."""
 from __future__ import annotations
 
+import hashlib
 import logging
 import threading
 import time
@@ -71,8 +72,13 @@ class MQTTClient:
         try:
             # 兼容paho-mqtt 1.x和2.x API。
             # client_id 必须按配置条目区分：只用秒级时间戳时，同一秒添加的
-            # 多台设备会拿到相同 ID，broker 会把前一条踢下线。
-            suffix = (self.entry_id or "")[-12:] or str(int(time.time() * 1000))
+            # 多台设备会拿到相同 ID，broker 会把前一条踢下线。取完整
+            # entry_id 的哈希，避免两条 entry_id 尾号相同也撞 ID。
+            suffix = (
+                hashlib.sha1((self.entry_id or "").encode()).hexdigest()[:12]
+                if self.entry_id
+                else str(int(time.time() * 1000))
+            )
             client_id = f"ha_vanward_{suffix}"
             try:
                 self._client = mqtt.Client(
@@ -107,10 +113,14 @@ class MQTTClient:
             # 才能立刻订阅命令主题，不会漏到下一次重连。
             if self.topics:
                 default_topics = [
-                    self.topics["temp_cmd"],
-                    self.topics["mode_cmd"],
-                    self.topics["switch_38"],
-                    self.topics["switch_42"],
+                    topic
+                    for topic in (
+                        self.topics.get("temp_cmd"),
+                        self.topics.get("mode_cmd"),
+                        self.topics.get("switch_38"),
+                        self.topics.get("switch_42"),
+                    )
+                    if topic
                 ]
             else:
                 default_topics = []
@@ -131,12 +141,17 @@ class MQTTClient:
         """Disconnect from MQTT broker."""
         with self._lock:
             if self._client:
+                # 先发 DISCONNECT 再停网络线程，避免 loop_stop 先把连接掐掉。
+                # 两步分开 try：disconnect 抛异常时也要停掉 loop 线程，否则重载
+                # 会不断堆积 paho 网络线程。
                 try:
-                    # 先发 DISCONNECT 再停网络线程，避免 loop_stop 先把连接掐掉
                     self._client.disconnect()
+                except Exception as err:  # noqa: BLE001
+                    _LOGGER.debug("MQTT disconnect 失败：%s", err)
+                try:
                     self._client.loop_stop()
-                except Exception:
-                    pass
+                except Exception as err:  # noqa: BLE001
+                    _LOGGER.debug("MQTT loop_stop 失败：%s", err)
                 self._connected = False
                 self._connected_event.clear()
 

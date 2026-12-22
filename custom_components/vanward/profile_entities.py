@@ -119,7 +119,8 @@ class _ProfileEntityBase:
         if index is None or index < 0 or index >= len(self._raw):
             return None
         try:
-            return int(self._raw[index])
+            # 云端偶尔把状态写成 "1.0" 这类浮点串，直接 int() 会失败
+            return int(float(self._raw[index]))
         except (TypeError, ValueError, OverflowError):
             return None
 

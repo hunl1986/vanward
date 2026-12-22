@@ -403,7 +403,7 @@ def discover_devices(
             sock.close()
 
     # 端口被占用、或者指定的 IP 还没出现：再用临时端口探一次这个 IP。
-    # found 以 fId 为键，不能直接 ``ip_hint not in found``，否则同一台会重复。
+    # found 以 IP 为键，不能直接 ``ip_hint not in found``，否则同一台会重复。
     known_ips = {str(item.get("ip") or "") for item in found.values()}
     if ip_hint and ip_hint not in known_ips:
         probe = probe_device(ip_hint, timeout=min(3.0, timeout), port=port)
@@ -726,11 +726,14 @@ class VanwardLocalClient:
             return False
 
         power_off = not _idx(self.status, IDX_POWER)
-        if power_off and ensure_power_on and updates.get(SHORT_POWER) != 1:
+        if power_off and ensure_power_on and SHORT_POWER not in updates:
             _LOGGER.info("热水器处于关机态，先开机再下发")
             if not await self._async_send_short({SHORT_POWER: 1}):
                 _LOGGER.warning("开机帧发送失败，本次调温已取消")
                 return False
+            # 开机帧成功后，后面的功能帧必须显式带「开机」，
+            # 否则固件会按关机态忽略温度 / 模式写入。
+            updates = {**updates, SHORT_POWER: 1}
             await asyncio.sleep(LOCAL_POWER_ON_DELAY)
 
         return await self._async_send_short(updates)
@@ -786,9 +789,18 @@ class VanwardLocalClient:
 
     async def async_set_flag(self, mask: int, on: bool) -> bool:
         """设置 / 清除功能位（单巡航、水增压等）."""
+        # 先等到首帧状态再算新值：否则 status 还是 None 时 current=0，
+        # 会把设备原有的其它功能位（点动 / E享 / 全天候）一起清掉。
+        if self.status is None and not await self._async_wait_status():
+            _LOGGER.warning("查询 2 秒仍没收到热水器应答，功能位指令已忽略")
+            return False
         current = _idx(self.status or [], IDX_FLAGS)
         value = (current | mask) if on else (current & ~mask & 0xFF)
-        return await self.async_write({SHORT_FLAGS: value})
+        # 关闭功能位时绝不能为了写 flags 先把热水器打开；只有打开功能位才允许
+        # 走 async_write 的「关机态先开机」流程（实体层已拦截关机态打开）。
+        return await self.async_write(
+            {SHORT_FLAGS: value}, ensure_power_on=on
+        )
 
     async def async_trigger_single_cruise(self) -> bool:
         """触发单巡航（置 bit0）."""
