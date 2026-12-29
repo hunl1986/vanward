@@ -351,11 +351,6 @@ POST /api/user/sendCtrlCommandToDevice
 
 表单只有 `uuid` / `token` / `deviceId` / `command`，`command` 是 `Status` 的逗号串。HTTP 失败会自动回退 WebSocket 整包下发。**下发成功后会把这一位同步进本地回读并广播给同一台设备的所有实体**：档案开关 / 下拉 / 数值、档案传感器、云端状态传感器一起刷新，不再只刷新刚点的那一个实体；设备 `0x22` 推送到达后再校正。
 
-### 用户覆盖与草稿
-
-- 用户覆盖：`<HA 配置目录>/vanward_profiles/*.json`，同 `id` 会覆盖内置档案，改完重载集成。
-- 草稿：`custom_components/vanward/profiles/generated/*.json`，带 `"_draft": true` 的档案启动时会跳过。
-- 档案加载失败不会阻止集成启动，只是相关设备退回通用能力。
 
 ### 生成新档案
 
