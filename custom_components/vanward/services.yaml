@@ -1,17 +1,19 @@
 set_status:
   name: 万和 · 通用云端写状态
   description: >-
-    把状态写回万和云。非热水器（油烟机、灶具等）没有公开字段表，
-    可以传 index + value 改一项，或直接传完整 status 数组；
-    先用「云端状态」传感器的 status_0…status_39 属性判断哪一项是你要的功能。
+    管理员专用。把状态写回万和云。只用于非热水器设备：已收录档案的品类
+    （油烟机、壁挂炉、洗碗机、消毒柜、净水器）优先用档案实体控制；未收录
+    档案的型号只会显示「云端状态」传感器，可先用它的 status_0…status_39
+    属性判断含义，再传 index + value 改一项，或直接传完整 status 数组。
   fields:
     entry_id:
       name: 配置条目
-      description: 填账号条目的 entry_id 时，会作用到该账号下所有非热水器设备；账号下有多台非热水器时建议改用 device_id 精确指定。填热水器会被拒绝（热水器请用 climate 实体 / 按钮），留空且不填 device_id 时只对非热水器设备生效。
+      description: 可选。填账号条目的 entry_id 时会限制在该账号内查找设备；一般直接用 device_id 精确指定即可。填热水器会被拒绝（热水器请用 climate 实体 / 按钮）。
       example: 01J8XYZABCDEF
     device_id:
       name: 万和设备号
-      description: 按万和云里的设备号筛选设备。
+      description: 必填。按万和云里的设备号指定要写入的设备。
+      required: true
       example: "100000000001"
     index:
       name: 状态下标

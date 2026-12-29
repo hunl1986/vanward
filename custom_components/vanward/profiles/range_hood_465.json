@@ -1,0 +1,81 @@
+{
+  "id": "range_hood_465",
+  "name": "抽油烟机（通用 10 项协议）",
+  "types": ["烟机", "油烟机", "抽油烟机", "吸油烟机", "CXW"],
+  "exclude_series": ["260", "310", "CQ", "L26SE", "L26SEG", "26TF", "LDCSX", "CXS", "318", "H08", "J950A", "J852A", "BF01L36T"],
+  "command": "range_hood",
+  "power_off_full_zero": true,
+  "on_defaults": {"speed": 2},
+  "note": "写 10 项，来自 APK 默认烟机组件 rangehoodcontrol（模块 465）的 updateStatus 重排：回读 [1,2,3,4,5,6,8,10,11,15] → 写 [0..9]，其中 [0]=电源、[1]=延时关机、[4]=模式、[5]=风速、[6]=照明。照明开=100 关=0。关机回读风速可能为 0，开机时用 on_defaults 风速 2 兜底。App 把 318/H08（模块 480）、J950A（503）、J852A（505）、BF01L36T（506）交给别的组件、帧布局不同，这里排除，等验证后再补档案。模式码在默认组件里只用 0/4 两种，暂不下拉。",
+  "write_map": [1, 2, 3, 4, 5, 6, 8, 10, 11, 15],
+  "fields": [
+    {
+      "key": "power",
+      "name": "电源",
+      "platform": "switch",
+      "write": 0,
+      "read": 1,
+      "on_value": 1,
+      "off_value": 0,
+      "icon": "mdi:power"
+    },
+    {
+      "key": "light",
+      "name": "照明",
+      "platform": "switch",
+      "write": 6,
+      "read": 8,
+      "on_value": 100,
+      "off_value": 0,
+      "requires_power": true,
+      "valid_values": [0, 100],
+      "icon": "mdi:lightbulb"
+    },
+    {
+      "key": "speed",
+      "name": "风速",
+      "platform": "select",
+      "write": 5,
+      "read": 6,
+      "requires_power": true,
+      "valid_values": [1, 2, 3, 4, 5, 6],
+      "icon": "mdi:fan",
+      "options": {
+        "1档": 1,
+        "2档": 2,
+        "3档": 3,
+        "4档": 4,
+        "5档": 5,
+        "6档": 6
+      }
+    },
+    {
+      "key": "mode",
+      "name": "模式码",
+      "platform": "sensor",
+      "read": 5,
+      "valid_values": [0, 4],
+      "enabled_default": false,
+      "icon": "mdi:chef-hat"
+    },
+    {
+      "key": "delay",
+      "name": "延时关机",
+      "platform": "switch",
+      "write": 1,
+      "read": 2,
+      "on_value": 1,
+      "off_value": 0,
+      "requires_power": true,
+      "valid_values": [0, 1],
+      "icon": "mdi:timer-outline"
+    },
+    {
+      "key": "error_code",
+      "name": "故障码",
+      "platform": "sensor",
+      "read": 0,
+      "icon": "mdi:alert-circle-outline"
+    }
+  ]
+}

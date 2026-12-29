@@ -6,9 +6,9 @@
 
 非热水器（油烟机 / 灶具 / 洗碗机等）：
 
-* 命中档案（``profiles/*.json``）的品类，按档案建开关（电源 / 分层洗 …）；
-* 没有档案的品类退回「云端电源」开关，在完整状态数组上按下标写开 / 关值
-  （下标与开 / 关值可在集成「配置」里改）。
+* 命中档案（``profiles/*.json``）的品类，按档案建开关（电源 / 照明 / 分层洗 …）；
+* 没有档案的品类只保留「云端状态」传感器，不建任何控制实体：
+  写数组下标含义未知时，默认按下标 1 / 开 1 / 关 0 猜电源会写坏设备。
 """
 from __future__ import annotations
 
@@ -24,30 +24,13 @@ from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from . import entity_unique_id, iter_entry_devices
 from .const import (
     CONF_IS_WATER_HEATER,
-    CONF_POWER_INDEX,
-    CONF_POWER_OFF_VALUE,
-    CONF_POWER_ON_VALUE,
     CONTROL_MODE_LOCAL,
-    DEFAULT_POWER_INDEX,
-    DEFAULT_POWER_OFF_VALUE,
-    DEFAULT_POWER_ON_VALUE,
-    RANGE_HOOD_DELAY_INDEX,
-    RANGE_HOOD_LIGHT_INDEX,
-    is_range_hood,
 )
 from .mqtt_client import signal_connection_update, signal_state_update
 from .profile_entities import ProfileSwitch
 from .vanward_local import FLAG_BOOST, FLAG_SINGLE_CRUISE
 
 _LOGGER = logging.getLogger(__name__)
-
-
-def _safe_int(value, default: int) -> int:
-    """配置里手改坏的下标 / 值不要拖垮整个平台."""
-    try:
-        return int(value)
-    except (TypeError, ValueError, OverflowError):
-        return default
 
 
 async def async_setup_entry(
@@ -62,28 +45,12 @@ async def async_setup_entry(
         if not bool(entry_data.get(CONF_IS_WATER_HEATER, True)):
             profile = data.get("profile")
             if profile is not None:
-                entities = [
+                all_entities.extend(
                     ProfileSwitch(hass, data, device_key, profile, item)
                     for item in profile.fields_for("switch")
-                ]
-            else:
-                entities = [VanwardCloudPowerSwitch(hass, data, device_key)]
-            if is_range_hood(entry_data) and profile is None:
-                entities.extend(
-                    [
-                        VanwardRangeHoodSwitch(
-                            hass, data, device_key, name="照明",
-                            suffix="hood_light", index=RANGE_HOOD_LIGHT_INDEX,
-                            field="light", icon="mdi:lightbulb",
-                        ),
-                        VanwardRangeHoodSwitch(
-                            hass, data, device_key, name="延时关机",
-                            suffix="hood_delay", index=RANGE_HOOD_DELAY_INDEX,
-                            field="delay", icon="mdi:timer-outline",
-                        ),
-                    ]
                 )
-            all_entities.extend(entities)
+            # 没有档案的品类只保留「云端状态」传感器：写数组下标含义未知，
+            # 不再默认用下标 1 / 开 1 / 关 0 去猜一个「云端电源」。
             continue
 
         args = (
@@ -276,253 +243,3 @@ class VanwardFlagSwitch(SwitchEntity):
         _LOGGER.info("%s%s（%s）", self._attr_name, "打开" if on else "关闭",
                      "本地" if self._local_mode else "云端")
 
-
-class VanwardCloudPowerSwitch(SwitchEntity):
-    """非热水器的云端电源开关：在完整状态数组上按下标写开 / 关值."""
-
-    _attr_should_poll = False
-    _attr_has_entity_name = False
-
-    def __init__(self, hass, data: dict, entry_id: str = "") -> None:
-        """Initialize."""
-        entry_data = data["entry_data"]
-        self.hass = hass
-        self._entry_id = entry_id
-        self.ws_client = data["ws_client"]
-        self._index = max(
-            0,
-            min(
-                63,
-                _safe_int(
-                    entry_data.get(CONF_POWER_INDEX, DEFAULT_POWER_INDEX),
-                    DEFAULT_POWER_INDEX,
-                ),
-            ),
-        )
-        self._on_value = max(
-            0,
-            min(
-                255,
-                _safe_int(
-                    entry_data.get(CONF_POWER_ON_VALUE, DEFAULT_POWER_ON_VALUE),
-                    DEFAULT_POWER_ON_VALUE,
-                ),
-            ),
-        )
-        self._off_value = max(
-            0,
-            min(
-                255,
-                _safe_int(
-                    entry_data.get(CONF_POWER_OFF_VALUE, DEFAULT_POWER_OFF_VALUE),
-                    DEFAULT_POWER_OFF_VALUE,
-                ),
-            ),
-        )
-        self._range_hood = is_range_hood(entry_data)
-        self._attr_name = "云端电源"
-        self._attr_icon = "mdi:power"
-        self._attr_unique_id = entity_unique_id(entry_data, "cloud_power")
-        self._attr_device_info = data["device_info"]
-        self._attr_is_on = None
-
-    @property
-    def available(self) -> bool:
-        """云端连接断开时置为不可用."""
-        return self.ws_client is not None and self.ws_client.available
-
-    @property
-    def extra_state_attributes(self) -> dict:
-        """把用到的下标和值暴露出来，方便在开发者工具里核对."""
-        return {
-            "状态下标": self._index,
-            "开值": self._on_value,
-            "关值": self._off_value,
-            "控制方式": "烟机短控制帧" if self._range_hood else "云端整包状态回传",
-        }
-
-    async def async_added_to_hass(self) -> None:
-        """Subscribe to state updates."""
-        await super().async_added_to_hass()
-        self.async_on_remove(
-            async_dispatcher_connect(
-                self.hass, signal_state_update(self._entry_id), self._handle_state_update
-            )
-        )
-        self.async_on_remove(
-            async_dispatcher_connect(
-                self.hass,
-                signal_connection_update(self._entry_id),
-                self._handle_connection_update,
-            )
-        )
-
-    @callback
-    def _handle_connection_update(self) -> None:
-        """云端连接变化时刷新可用性."""
-        self.async_write_ha_state()
-
-    @callback
-    def _handle_state_update(self, state: dict) -> None:
-        """从完整状态数组里读出电源位."""
-        raw = state.get("raw")
-        if not raw or self._index >= len(raw):
-            # 数组还没到 / 本机状态不够长：不要继续显示上一次的开关状态
-            if self._attr_is_on is not None:
-                self._attr_is_on = None
-                self.async_write_ha_state()
-            return
-        try:
-            value = int(raw[self._index])
-        except (TypeError, ValueError, OverflowError):
-            if self._attr_is_on is not None:
-                self._attr_is_on = None
-                self.async_write_ha_state()
-            return
-        is_on = value == self._on_value
-        if is_on != self._attr_is_on:
-            self._attr_is_on = is_on
-            self.async_write_ha_state()
-
-    async def async_turn_on(self, **kwargs) -> None:
-        """打开."""
-        await self._async_apply(self._on_value, "打开")
-
-    async def async_turn_off(self, **kwargs) -> None:
-        """关闭."""
-        await self._async_apply(self._off_value, "关闭")
-
-    async def _async_apply(self, value: int, action: str) -> None:
-        if self.ws_client is None:
-            _LOGGER.warning("云端未连接，%s 未下发", self._attr_name)
-            return
-        if self._range_hood:
-            ok = await self.ws_client.async_set_range_hood_power(
-                value == self._on_value
-            )
-        else:
-            ok = await self.ws_client.async_set_status_index(self._index, value)
-        if ok:
-            self._attr_is_on = value == self._on_value
-            self.async_write_ha_state()
-            _LOGGER.info("%s%s（云端下标 %s = %s）", self._attr_name, action, self._index, value)
-        else:
-            _LOGGER.warning(
-                "%s%s失败：云端未连接或还没收到设备状态", self._attr_name, action
-            )
-
-
-class VanwardRangeHoodSwitch(SwitchEntity):
-    """烟机功能开关（照明 / 延时关机），走 10 项短控制帧."""
-
-    _attr_should_poll = False
-    _attr_has_entity_name = False
-
-    def __init__(
-        self,
-        hass,
-        data: dict,
-        entry_id: str,
-        *,
-        name: str,
-        suffix: str,
-        index: int,
-        field: str,
-        icon: str,
-    ) -> None:
-        """Initialize."""
-        self.hass = hass
-        self._entry_id = entry_id
-        self.ws_client = data["ws_client"]
-        self._index = index
-        self._field = field
-        self._attr_name = name
-        self._attr_icon = icon
-        self._attr_unique_id = entity_unique_id(data["entry_data"], suffix)
-        self._attr_device_info = data["device_info"]
-        self._attr_is_on = None
-        # 烟机电源状态：关机 / 首帧未到时照明、延时不可用
-        self._hood_on: bool | None = None
-
-    @property
-    def available(self) -> bool:
-        """云端已连接且烟机开着时才允许操作照明 / 延时."""
-        if self.ws_client is None or not self.ws_client.available:
-            return False
-        return self._hood_on is True
-
-    @property
-    def extra_state_attributes(self) -> dict:
-        """暴露回读下标，方便核对."""
-        return {"状态下标": self._index, "控制方式": "烟机短控制帧"}
-
-    async def async_added_to_hass(self) -> None:
-        """Subscribe to state updates."""
-        await super().async_added_to_hass()
-        self.async_on_remove(
-            async_dispatcher_connect(
-                self.hass, signal_state_update(self._entry_id), self._handle_state_update
-            )
-        )
-        self.async_on_remove(
-            async_dispatcher_connect(
-                self.hass,
-                signal_connection_update(self._entry_id),
-                self._handle_connection_update,
-            )
-        )
-
-    @callback
-    def _handle_connection_update(self) -> None:
-        """云端连接变化时刷新可用性."""
-        self.async_write_ha_state()
-
-    @callback
-    def _handle_state_update(self, state: dict) -> None:
-        """按完整状态数组刷新开关."""
-        refresh = False
-        raw = state.get("raw")
-        if isinstance(raw, list) and len(raw) > 1:
-            try:
-                power = bool(int(raw[1]))
-            except (TypeError, ValueError, OverflowError):
-                power = None
-            if power != self._hood_on:
-                self._hood_on = power
-                refresh = True
-        if not raw or self._index >= len(raw):
-            # 数组还没到 / 不够长：清空，避免显示上一次的开关状态
-            if self._attr_is_on is not None:
-                self._attr_is_on = None
-                refresh = True
-        else:
-            try:
-                is_on = bool(int(raw[self._index]))
-            except (TypeError, ValueError, OverflowError):
-                is_on = None
-            if is_on != self._attr_is_on:
-                self._attr_is_on = is_on
-                refresh = True
-        if refresh:
-            self.async_write_ha_state()
-
-    async def async_turn_on(self, **kwargs) -> None:
-        """打开."""
-        await self._async_apply(1)
-
-    async def async_turn_off(self, **kwargs) -> None:
-        """关闭."""
-        await self._async_apply(0)
-
-    async def _async_apply(self, value: int) -> None:
-        if self._hood_on is not True:
-            raise HomeAssistantError("烟机处于关闭状态，请先打开电源再操作")
-        if self.ws_client is None:
-            raise HomeAssistantError("云端未连接")
-        ok = await self.ws_client.async_set_range_hood(**{self._field: value})
-        if ok:
-            self._attr_is_on = bool(value)
-            self.async_write_ha_state()
-            _LOGGER.info("%s%s（烟机短控制帧）", self._attr_name, "打开" if value else "关闭")
-        else:
-            _LOGGER.warning("%s下发失败：云端未连接或还没收到状态", self._attr_name)

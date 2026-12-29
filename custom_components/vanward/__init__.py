@@ -108,10 +108,11 @@ OTHER_PLATFORMS: list[Platform] = [
 CONFIG_SCHEMA = cv.empty_config_schema(DOMAIN)
 
 # 通用云端写状态服务：非热水器没有公开字段表，直接按下标改
+# 管理员服务：写数组下标是设备底层协议，只给管理员用，且必须指明 device_id
 SERVICE_SET_STATUS_SCHEMA = vol.Schema(
     {
         vol.Optional("entry_id"): str,
-        vol.Optional(CONF_DEVICE_ID): str,
+        vol.Required(CONF_DEVICE_ID): str,
         vol.Optional("index"): vol.Coerce(int),
         vol.Optional("value"): vol.Coerce(int),
         vol.Optional("status"): [vol.Coerce(int)],
@@ -179,6 +180,21 @@ async def async_handle_set_status(hass: HomeAssistant, call) -> None:
             raise HomeAssistantError(
                 "这台设备当前不是云端控制（或云端还没启动），无法下发状态"
             )
+        read_status = getattr(ws_client, "_read_status", None)
+        if not isinstance(read_status, list) or not read_status:
+            raise HomeAssistantError(
+                "还没收到这台设备的状态，等一次状态推送后再下发"
+            )
+        if isinstance(status, list) and status and len(status) != len(read_status):
+            raise HomeAssistantError(
+                f"status 长度 {len(status)} 与设备状态长度 {len(read_status)} 不一致；"
+                "整包下发必须保持相同长度"
+            )
+        if not (isinstance(status, list) and status):
+            if index is None or index < 0 or index >= len(read_status):
+                raise HomeAssistantError(
+                    f"状态下标 {index} 超出设备状态范围 0~{len(read_status) - 1}"
+                )
 
     for key, info in targets:
         ws_client = info.get("ws_client")
@@ -217,7 +233,10 @@ def build_device_info(entry_data: dict[str, Any]) -> dict[str, Any]:
     device_type = str(entry_data.get(CONF_DEVICE_TYPE) or "").strip()
     model = str(entry_data.get(CONF_MODEL) or "").strip()
     info: dict[str, Any] = {
-        "identifiers": {(DOMAIN, device_id)},
+        # 同时带上 ("mqtt", device_id)：MQTT 自动发现的设备标识会被 HA
+        # 归一成 ("mqtt", id)，这样 MQTT 温控实体和集成实体合并到同一张设备卡，
+        # 不会在设备列表里出现两个同名设备。
+        "identifiers": {(DOMAIN, device_id), ("mqtt", device_id)},
         "name": device_display_name(entry_data),
         "manufacturer": "Vanward 万和",
         # 型号一栏带上设备类型，HA 里能直接看出是热水器还是抽油烟机
@@ -390,7 +409,13 @@ async def async_setup(hass: HomeAssistant, config: ConfigType) -> bool:
         _LOGGER.exception("加载设备档案失败，本次只启用通用云端状态实体")
 
     if not hass.services.has_service(DOMAIN, SERVICE_SET_STATUS):
-        hass.services.async_register(
+        # 管理员服务：普通用户不能直接改设备底层状态数组。
+        # 注意 API 是 helpers.service 里的模块级函数，不是
+        # ServiceRegistry 的方法（后者没有 async_register_admin_service）。
+        from homeassistant.helpers.service import async_register_admin_service
+
+        async_register_admin_service(
+            hass,
             DOMAIN,
             SERVICE_SET_STATUS,
             partial(async_handle_set_status, hass),
@@ -432,7 +457,7 @@ async def _async_setup_device_entry(hass: HomeAssistant, entry) -> bool:
         profile = match_profile(entry.data, profiles)
         if profile is None:
             _LOGGER.info(
-                "设备 %s（%s %s %s）没有匹配的档案，只建云端状态 / 云端电源实体",
+                "设备 %s（%s %s %s）没有匹配的档案，只建云端状态传感器（只读）",
                 entry.data.get(CONF_DEVICE_ID),
                 entry.data.get(CONF_DEVICE_TYPE),
                 entry.data.get(CONF_SERIES),

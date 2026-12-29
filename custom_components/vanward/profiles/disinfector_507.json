@@ -1,0 +1,27 @@
+{
+  "id": "disinfector_507",
+  "name": "消毒柜（Q-X5 系列）",
+  "types": ["消毒柜"],
+  "series": ["Q-X5"],
+  "note": "App 里 Q-X5 系列走 sterilizerX5control（模块 507），写 14 项：回读 [1,2,3,13,14,15,16,17,18,19,20,21,22,23] → 写 [0..13]，0=电源、1=模式、2=时长、3..13=分层 / 温度等。模式与时长编码未在实机确认，只开放电源位。",
+  "write_map": [1, 2, 3, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23],
+  "fields": [
+    {
+      "key": "power",
+      "name": "电源",
+      "platform": "switch",
+      "write": 0,
+      "read": 1,
+      "on_value": 1,
+      "off_value": 0,
+      "icon": "mdi:power"
+    },
+    {
+      "key": "error_code",
+      "name": "故障码",
+      "platform": "sensor",
+      "read": 0,
+      "icon": "mdi:alert-circle-outline"
+    }
+  ]
+}

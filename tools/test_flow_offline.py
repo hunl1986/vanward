@@ -162,6 +162,19 @@ mod("homeassistant.helpers.aiohttp_client", async_get_clientsession=lambda hass:
 mod("homeassistant.helpers.dispatcher", async_dispatcher_send=lambda *a, **k: None,
     async_dispatcher_connect=lambda *a, **k: (lambda: None))
 mod("homeassistant.helpers.entity_platform", AddEntitiesCallback=object)
+ADMIN_SERVICE_CALLS = []
+
+
+def _fake_register_admin_service(hass, domain, service, service_func, schema=None):
+    """替身：记录管理员服务注册，验证用的是 helpers.service 的模块级函数."""
+    ADMIN_SERVICE_CALLS.append((domain, service, service_func, schema))
+    return None
+
+
+mod(
+    "homeassistant.helpers.service",
+    async_register_admin_service=_fake_register_admin_service,
+)
 mod(
     "homeassistant.helpers.entity",
     EntityCategory=types.SimpleNamespace(DIAGNOSTIC="diagnostic"),
@@ -481,10 +494,15 @@ async def flow_tests():
     check("4-14 非热水器强制云端", res["data"].get(const.CONF_CONTROL_MODE) == MODE_CLOUD, res["data"].get(const.CONF_CONTROL_MODE))
     check("4-15 非热水器品类写成抽油烟机", res["data"].get(const.CONF_DEVICE_TYPE) == "抽油烟机", res["data"].get(const.CONF_DEVICE_TYPE))
     check(
-        "4-15a 非热水器带电源默认映射（下标 1 / 开 1 / 关 0）",
-        res["data"].get(const.CONF_POWER_INDEX) == 1
-        and res["data"].get(const.CONF_POWER_ON_VALUE) == 1
-        and res["data"].get(const.CONF_POWER_OFF_VALUE) == 0,
+        "4-15a 非热水器不再写入电源映射",
+        not any(
+            key in res["data"]
+            for key in (
+                const.CONF_POWER_INDEX,
+                const.CONF_POWER_ON_VALUE,
+                const.CONF_POWER_OFF_VALUE,
+            )
+        ),
         res["data"],
     )
 
@@ -1029,34 +1047,27 @@ async def options_tests():
     res = await flow3.async_step_init({const.CONF_CONTROL_MODE: MODE_LOCAL})
     check("6-17 非热水器强制本地被拦", res["errors"].get(const.CONF_CONTROL_MODE) == "local_water_heater_only", res["errors"])
 
-    # 非热水器：电源下标 / 开值 / 关值可改并落库
+    # 非热水器：配置页不再出现电源下标 / 开值 / 关值（1.4.2 起由档案实体接管）
     res = await flow3.async_step_init()
     markers3 = {m.key: m for m in res["schema"].schema}
     check(
-        "6-24 非热水器配置页有电源下标与开/关值",
-        {const.CONF_POWER_INDEX, const.CONF_POWER_ON_VALUE, const.CONF_POWER_OFF_VALUE} <= set(markers3),
+        "6-24 非热水器配置页不再有电源映射字段",
+        not ({const.CONF_POWER_INDEX, const.CONF_POWER_ON_VALUE, const.CONF_POWER_OFF_VALUE} & set(markers3)),
         list(markers3),
     )
+    check("6-25 非热水器说明提到档案实体", "档案" in res["placeholders"]["power_help"], res["placeholders"]["power_help"])
+    res = await flow3.async_step_init({const.CONF_CONTROL_MODE: MODE_CLOUD})
+    check("6-26 非热水器只改控制方式也能保存", res["type"] == "create_entry", res["type"])
     check(
-        "6-25 电源字段默认 1 / 1 / 0",
-        (markers3[const.CONF_POWER_INDEX].default,
-         markers3[const.CONF_POWER_ON_VALUE].default,
-         markers3[const.CONF_POWER_OFF_VALUE].default) == (1, 1, 0),
-        [markers3[k].default for k in (const.CONF_POWER_INDEX, const.CONF_POWER_ON_VALUE, const.CONF_POWER_OFF_VALUE)],
-    )
-    check("6-26 非热水器配置页有中文说明", "整包状态回传" in res["placeholders"]["power_help"], res["placeholders"]["power_help"])
-    res = await flow3.async_step_init({
-        const.CONF_CONTROL_MODE: MODE_CLOUD,
-        const.CONF_POWER_INDEX: 3,
-        const.CONF_POWER_ON_VALUE: 2,
-        const.CONF_POWER_OFF_VALUE: 1,
-    })
-    check("6-27 非热水器电源映射保存", res["type"] == "create_entry", res["type"])
-    check(
-        "6-28 电源映射写入条目",
-        (hood_entry.data.get(const.CONF_POWER_INDEX),
-         hood_entry.data.get(const.CONF_POWER_ON_VALUE),
-         hood_entry.data.get(const.CONF_POWER_OFF_VALUE)) == (3, 2, 1),
+        "6-27 非热水器不再写入电源映射",
+        not any(
+            key in hood_entry.data
+            for key in (
+                const.CONF_POWER_INDEX,
+                const.CONF_POWER_ON_VALUE,
+                const.CONF_POWER_OFF_VALUE,
+            )
+        ),
         hood_entry.data,
     )
     await asyncio.sleep(0)
@@ -1080,28 +1091,18 @@ async def options_tests():
     res = await flow_bad.async_step_init()
     markers_bad = {m.key: m for m in res["schema"].schema}
     check(
-        "6-29b 脏电源字段回退默认值，选项页不崩溃",
+        "6-29b 脏电源字段不再影响选项页",
         res["step_id"] == "init"
-        and (markers_bad[const.CONF_POWER_INDEX].default,
-             markers_bad[const.CONF_POWER_ON_VALUE].default,
-             markers_bad[const.CONF_POWER_OFF_VALUE].default) == (1, 1, 0),
-        [getattr(markers_bad.get(k), "default", None) for k in (
-            const.CONF_POWER_INDEX, const.CONF_POWER_ON_VALUE, const.CONF_POWER_OFF_VALUE
-        )],
+        and not ({const.CONF_POWER_INDEX, const.CONF_POWER_ON_VALUE, const.CONF_POWER_OFF_VALUE} & set(markers_bad)),
+        list(markers_bad),
     )
     mode_marker = list(res["schema"].schema)[0]
     check("6-29c 非热水器旧 local 模式回落到 cloud 默认", mode_marker.default == MODE_CLOUD, mode_marker.default)
 
-    res = await flow3.async_step_init({
-        const.CONF_CONTROL_MODE: MODE_CLOUD,
-        const.CONF_POWER_INDEX: 1,
-        const.CONF_POWER_ON_VALUE: 2,
-        const.CONF_POWER_OFF_VALUE: 2,
-    })
+    res = await flow3.async_step_init({const.CONF_CONTROL_MODE: MODE_CLOUD})
     check(
-        "6-29d 非热水器开值与关值相同被拦截",
-        res.get("step_id") == "init"
-        and res["errors"].get(const.CONF_POWER_OFF_VALUE) == "power_values_same",
+        "6-29d 非热水器不再校验开值/关值",
+        res["type"] == "create_entry",
         res.get("errors"),
     )
 
@@ -1217,6 +1218,7 @@ class FakeHassService:
 class RecordingClient:
     def __init__(self):
         self.connected = True
+        self._read_status = [0] * 10
         self.written = []
         self.indexed = []
         self.cache_flags = []
@@ -1268,8 +1270,22 @@ async def service_tests():
     await core.async_handle_set_status(hass, FakeCall({"index": 2, "value": 5}))
     check("9-4 服务按下标下发", ws_client.indexed == [(2, 5)], ws_client.indexed)
 
-    await core.async_handle_set_status(hass, FakeCall({"status": [0, 1, 2]}))
-    check("9-5 服务支持整包数组", ws_client.written == [[0, 1, 2]], ws_client.written)
+    await core.async_handle_set_status(hass, FakeCall({"status": [0] * 10}))
+    check("9-5 服务支持整包数组", ws_client.written == [[0] * 10], ws_client.written)
+
+    raised = False
+    try:
+        await core.async_handle_set_status(hass, FakeCall({"status": [0, 1, 2]}))
+    except core.HomeAssistantError:
+        raised = True
+    check("9-5b 整包长度与设备不一致时拒绝", raised, raised)
+
+    raised = False
+    try:
+        await core.async_handle_set_status(hass, FakeCall({"index": 99, "value": 1}))
+    except core.HomeAssistantError:
+        raised = True
+    check("9-5c 下标越界时拒绝", raised, raised)
 
     await core.async_handle_set_status(hass, FakeCall({"device_id": "abc123", "index": 1, "value": 0}))
     check("9-6 服务按设备号匹配", ws_client.indexed[-1] == (1, 0), ws_client.indexed)
@@ -1364,63 +1380,78 @@ async def service_tests():
     check("9-10 非云端设备下发时明确报错", raised, raised)
 
 
-# ================================================================ 10. 非热水器「云端电源」开关
+# ================================================================ 10. 无档案设备只读 / 档案实体
 async def switch_tests():
-    ws_client = RecordingClient()
+    # 1.4.2：删掉「云端电源」通用开关，没有档案的品类只留云端状态传感器
+    check(
+        "10-1 已删除无档案通用云端电源开关",
+        not hasattr(switch_mod, "VanwardCloudPowerSwitch"),
+        [name for name in dir(switch_mod) if "CloudPower" in name],
+    )
+    check(
+        "10-2 已删除烟机专用开关（改由档案实体接管）",
+        not hasattr(switch_mod, "VanwardRangeHoodSwitch"),
+        [name for name in dir(switch_mod) if "RangeHood" in name],
+    )
+
+    # 档案开关：烟机电源 / 照明按档案下标写入
+    profiles = profile_mod.load_profiles()
+    hood_entry = {
+        const.CONF_DEVICE_TYPE: "吸油烟机",
+        const.CONF_MODEL: "CXW-310-L13Q",
+        const.CONF_SERIES: "310",
+        const.CONF_DEVICE_ID: "hood1",
+    }
+    hood = profile_mod.match_profile(hood_entry, profiles)
+    check("10-3 烟机命中 492 档案", hood is not None and hood.id == "range_hood_492", hood)
+
+    written = []
+
+    class HoodClient:
+        available = True
+
+        async def async_write_profile(self, profile, field, value):
+            written.append((profile.id, field.key, value))
+            return True
+
     data = {
-        "entry_data": {
-            const.CONF_DEVICE_ID: "abc123",
-            const.CONF_IS_WATER_HEATER: False,
-            const.CONF_POWER_INDEX: 1,
-            const.CONF_POWER_ON_VALUE: 1,
-            const.CONF_POWER_OFF_VALUE: 0,
-        },
-        "ws_client": ws_client,
+        "ws_client": HoodClient(),
+        "entry_data": hood_entry,
         "device_info": {},
     }
-    entity = switch_mod.VanwardCloudPowerSwitch(FakeHass3(), data)
-    entity.async_write_ha_state = lambda: None
-    check("10-1 电源开关默认状态未知", entity._attr_is_on is None, entity._attr_is_on)
-    check("10-1a 云端连接时实体可用", entity.available is True, entity.available)
-    ws_client.connected = False
-    check("10-1b 云端断开时实体不可用", entity.available is False, entity.available)
-    ws_client.connected = True
-    entity._handle_state_update({"raw": [0, 1, 2]})
-    check("10-2 从状态数组读出开机", entity._attr_is_on is True, entity._attr_is_on)
-    entity._handle_state_update({"raw": [0, 0, 2]})
-    check("10-3 从状态数组读出关机", entity._attr_is_on is False, entity._attr_is_on)
-    await entity.async_turn_on()
-    check("10-4 打开写下标 1 = 1", ws_client.indexed[-1] == (1, 1), ws_client.indexed)
-    await entity.async_turn_off()
-    check("10-5 关闭写下标 1 = 0", ws_client.indexed[-1] == (1, 0), ws_client.indexed)
-    check("10-6 属性暴露下标与开/关值",
-          entity.extra_state_attributes.get("状态下标") == 1
-          and entity.extra_state_attributes.get("开值") == 1,
-          entity.extra_state_attributes)
-
-    # 自定义下标 / 开值 / 关值
-    data2 = dict(data)
-    data2["entry_data"] = {
-        **data["entry_data"],
-        const.CONF_POWER_INDEX: 3,
-        const.CONF_POWER_ON_VALUE: 2,
-        const.CONF_POWER_OFF_VALUE: 7,
-    }
-    entity2 = switch_mod.VanwardCloudPowerSwitch(FakeHass3(), data2)
-    entity2.async_write_ha_state = lambda: None
-    entity2._handle_state_update({"raw": [0, 0, 0, 2]})
-    check("10-7 自定义下标读开值", entity2._attr_is_on is True, entity2._attr_is_on)
-    await entity2.async_turn_off()
-    check("10-8 自定义关值下发", ws_client.indexed[-1] == (3, 7), ws_client.indexed)
+    light = profile_entities.ProfileSwitch(
+        FakeHass3(), data, "hood1", hood, hood.field_by_key("light")
+    )
+    light.async_write_ha_state = lambda: None
+    raw = [0] * 19
+    raw[0], raw[1], raw[2], raw[5], raw[6], raw[8] = 0, 1, 0, 1, 2, 0
+    light._handle_state_update({"raw": list(raw)})
+    check("10-4 照明回读为关", light.is_on is False, light.is_on)
+    check("10-5 开机后照明可用", light.available is True, light.available)
+    await light.async_turn_on()
+    check(
+        "10-6 照明按档案字段下发（写 6 = 1）",
+        written and written[-1] == ("range_hood_492", "light", 1),
+        written,
+    )
+    raw[1] = 0
+    light._handle_state_update({"raw": list(raw)})
+    check("10-7 关机后照明置灰", light.available is False, light.available)
 
     # 云端未连接时不影响界面
     data3 = dict(data)
     data3["ws_client"] = None
-    entity3 = switch_mod.VanwardCloudPowerSwitch(FakeHass3(), data3)
-    entity3.async_write_ha_state = lambda: None
-    await entity3.async_turn_on()
-    check("10-9 云端未连接时不抛异常", entity3._attr_is_on is None, entity3._attr_is_on)
-    check("10-9a 云端客户端为空时实体不可用", entity3.available is False, entity3.available)
+    light3 = profile_entities.ProfileSwitch(
+        FakeHass3(), data3, "hood1", hood, hood.field_by_key("light")
+    )
+    light3.async_write_ha_state = lambda: None
+    raised = False
+    try:
+        await light3.async_turn_on()
+    except core.HomeAssistantError:
+        raised = True
+    check("10-8 云端未连接时界面明确报错", raised, raised)
+    check("10-9 云端客户端为空时实体不可用", light3.available is False, light3.available)
 
     # 热水器云端零冷水开关：单巡航 bit7 / 水增压 bit5，低 4 位模式不参与判断
     class CruiseClient:
@@ -1643,133 +1674,15 @@ async def switch_tests():
         channel_local.extra_state_attributes,
     )
 
-    # 烟机：10 项短控制帧（网页实测格式）
-    hood_ws = object.__new__(ws.VanwardWSClient)
-    hood_ws._read_status = [0, 1, 1, 0, 0, 2, 4, 0, 1] + [0] * 18
+    # 1.4.2：烟机控制已改为档案实体 + range_hood_command 整帧校验，
+    # 旧的 VanwardRangeHoodSwitch / VanwardCloudPowerSwitch 已删除，
+    # 具体组帧与置灰行为见 10-3…10-9 与 12-16…12-21。
     check(
-        "10-10 烟机控制帧按回读值组装",
-        hood_ws.range_hood_command() == [1, 1, 0, 0, 2, 4, 1, 0, 0, 0],
-        hood_ws.range_hood_command(),
+        "10-10 烟机专用实体类已移除",
+        not hasattr(switch_mod, "VanwardRangeHoodSwitch")
+        and not hasattr(switch_mod, "VanwardCloudPowerSwitch"),
+        [name for name in dir(switch_mod) if "Hood" in name or "Power" in name],
     )
-    check(
-        "10-11 烟机控制帧可改模式与风速",
-        hood_ws.range_hood_command(mode=3, speed=5)[4:6] == [3, 5],
-        hood_ws.range_hood_command(mode=3, speed=5),
-    )
-
-    sent = []
-
-    async def fake_send(values, update_cache):
-        sent.append((list(values), update_cache))
-        return True
-
-    hood_ws._async_send_update = fake_send
-    hood_ws._read_status = [0, 0] + [0] * 25
-    await hood_ws.async_set_range_hood_power(True)
-    check(
-        "10-12 烟机开机发短帧且不改缓存",
-        sent[-1] == ([1, 0, 0, 0, 1, 2, 0, 0, 0, 0], False),
-        sent[-1],
-    )
-    await hood_ws.async_set_range_hood_power(False)
-    check(
-        "10-13 烟机关机发全 0 完整数组",
-        sent[-1] == ([0] * 27, True),
-        sent[-1],
-    )
-    hood_ws._read_status = [0, 1] + [0] * 25
-    await hood_ws.async_set_range_hood(power=0)
-    check(
-        "10-13a2 显式 power=0 也走完整数组关机",
-        sent[-1] == ([0] * 27, True),
-        sent[-1],
-    )
-    check(
-        "10-13a3 非法控制字段不会抛异常",
-        hood_ws.range_hood_command(speed="fast") == [],
-        hood_ws.range_hood_command(speed="fast"),
-    )
-    hood_ws._read_status = [0, 0] + [0] * 25
-
-    # 关机门禁：没显式开机时，其它功能必须先开机
-    before = len(sent)
-    ok = await hood_ws.async_set_range_hood(light=1)
-    check(
-        "10-13a 烟机关机时照明被拒",
-        ok is False and len(sent) == before,
-        (ok, len(sent), before),
-    )
-    ok = await hood_ws.async_set_range_hood(power=1)
-    check(
-        "10-13b 烟机关机时允许开机",
-        ok is True and sent[-1][0][0] == 1,
-        (ok, sent[-1] if sent else None),
-    )
-    hood_ws._read_status = [0, 1] + [0] * 25
-    ok = await hood_ws.async_set_range_hood(light=0)
-    check(
-        "10-13c 烟机开机时允许改照明",
-        ok is True and sent[-1][0][1] == 0,
-        (ok, sent[-1] if sent else None),
-    )
-
-    # 烟机实体：电源走专用方法，照明/延时读 raw 下标
-    class HoodClient:
-        def __init__(self):
-            self.connected = True
-            self.calls = []
-
-        @property
-        def available(self):
-            return self.connected
-
-        async def async_set_range_hood_power(self, on):
-            self.calls.append(("power", on))
-            return True
-
-        async def async_set_range_hood(self, **changes):
-            self.calls.append(("hood", changes))
-            return True
-
-    hood_client = HoodClient()
-    hood_data = {
-        "entry_data": {
-            const.CONF_DEVICE_ID: "hood123",
-            const.CONF_IS_WATER_HEATER: False,
-            const.CONF_DEVICE_TYPE: "烟机",
-            const.CONF_MODEL: "CXW-310-L13Q",
-        },
-        "ws_client": hood_client,
-        "device_info": {},
-    }
-    hood_power = switch_mod.VanwardCloudPowerSwitch(FakeHass3(), hood_data)
-    hood_power.async_write_ha_state = lambda: None
-    await hood_power.async_turn_on()
-    check("10-14 烟机电源走专用开机帧", hood_client.calls[-1] == ("power", True), hood_client.calls)
-    light = switch_mod.VanwardRangeHoodSwitch(
-        FakeHass3(), hood_data, "entry-hood",
-        name="照明", suffix="hood_light",
-        index=const.RANGE_HOOD_LIGHT_INDEX, field="light", icon="mdi:lightbulb",
-    )
-    light.async_write_ha_state = lambda: None
-    light._handle_state_update({"raw": [0, 1, 1, 0, 0, 2, 4]})
-    check("10-15 烟机照明从 raw[2] 回读", light._attr_is_on is True, light._attr_is_on)
-    await light.async_turn_off()
-    check("10-16 烟机照明发短控制帧", hood_client.calls[-1] == ("hood", {"light": 0}), hood_client.calls)
-    check("10-16a 烟机实体连接时可用", light.available is True, light.available)
-    hood_client.connected = False
-    check("10-16b 烟机实体断开时不可用", light.available is False, light.available)
-    hood_client.connected = True
-
-    # 烟机关机后照明 / 延时 / 模式 / 风速都必须置灰并拒绝动作
-    light._handle_state_update({"raw": [0, 0, 0, 0, 0, 2, 4]})
-    check("10-16c 烟机关机时照明置灰", light.available is False, light.available)
-    before = len(hood_client.calls)
-    try:
-        await light.async_turn_on()
-    except core.HomeAssistantError:
-        pass
-    check("10-16d 烟机关机时照明拒绝动作", len(hood_client.calls) == before, hood_client.calls)
 
 
 # ================================================================ 11. 多设备隔离 / 可用性 / MQTT 唯一 ID
@@ -1987,26 +1900,56 @@ async def profile_tests():
 
     boiler_entry = {
         const.CONF_DEVICE_TYPE: "燃气壁挂炉",
-        const.CONF_SERIES: "252",
+        const.CONF_SERIES: "B5",
         const.CONF_MODEL: "L1PB26",
     }
-    dishwasher_entry = {const.CONF_DEVICE_TYPE: "洗碗机", const.CONF_SERIES: "511"}
-    purifier_entry = {const.CONF_DEVICE_TYPE: "净水器"}
+    dishwasher_entry = {const.CONF_DEVICE_TYPE: "洗碗机", const.CONF_SERIES: "BF05"}
+    dishwasher_generic_entry = {const.CONF_DEVICE_TYPE: "洗碗机", const.CONF_SERIES: "WQP9"}
+    dishwasher_unknown_entry = {const.CONF_DEVICE_TYPE: "洗碗机", const.CONF_SERIES: "ZZ9"}
+    purifier_entry = {
+        const.CONF_DEVICE_TYPE: "净水器",
+        const.CONF_MODEL: "VRO-S503",
+    }
+    purifier_unknown_entry = {
+        const.CONF_DEVICE_TYPE: "净水器",
+        const.CONF_MODEL: "OTHER-9000",
+    }
     unknown_entry = {const.CONF_DEVICE_TYPE: "电热水器"}
 
     boiler = profile_mod.match_profile(boiler_entry, profiles)
     dishwasher = profile_mod.match_profile(dishwasher_entry, profiles)
+    dishwasher_generic = profile_mod.match_profile(dishwasher_generic_entry, profiles)
+    dishwasher_unknown = profile_mod.match_profile(dishwasher_unknown_entry, profiles)
     purifier = profile_mod.match_profile(purifier_entry, profiles)
+    purifier_unknown = profile_mod.match_profile(purifier_unknown_entry, profiles)
     check(
         "12-2 按品类 / 系列匹配档案",
         boiler is not None and boiler.id == "boiler_252"
         and dishwasher is not None and dishwasher.id == "dishwasher_511"
-        and purifier is not None and purifier.id == "purifier_483",
-        (boiler and boiler.id, dishwasher and dishwasher.id, purifier and purifier.id),
+        and dishwasher_generic is not None and dishwasher_generic.id == "dishwasher_496"
+        and dishwasher_unknown is None
+        and purifier is not None and purifier.id == "purifier_483"
+        and purifier_unknown is None,
+        (
+            boiler and boiler.id,
+            dishwasher and dishwasher.id,
+            dishwasher_generic and dishwasher_generic.id,
+            dishwasher_unknown and dishwasher_unknown.id,
+            purifier and purifier.id,
+            purifier_unknown and purifier_unknown.id,
+        ),
     )
     check(
         "12-3 未收录品类不硬套档案",
         profile_mod.match_profile(unknown_entry, profiles) is None,
+    )
+    check(
+        "12-3b 未上报系列的锅炉不再被单字母系列误命中",
+        profile_mod.match_profile(
+            {const.CONF_DEVICE_TYPE: "燃气壁挂炉", const.CONF_MODEL: "L1PB26"},
+            profiles,
+        )
+        is None,
     )
 
     # 壁挂炉回读数组 -> 15 项写数组
@@ -2047,7 +1990,7 @@ async def profile_tests():
         return True
 
     client.async_send_status_http = fake_http
-    ok = await client.async_write_profile(boiler, 1, 45)
+    ok = await client.async_write_profile(boiler, boiler.field_by_key("bath_set_temp"), 45)
     check(
         "12-7 档案下发走 HTTP 且只改目标位",
         ok and len(sent) == 1 and len(sent[0]) == 15
@@ -2073,7 +2016,7 @@ async def profile_tests():
 
     client2.async_send_status_http = fail_http
     client2._async_send_update = fake_ws
-    ok2 = await client2.async_write_profile(boiler, 2, 60)
+    ok2 = await client2.async_write_profile(boiler, boiler.field_by_key("heat_set_temp"), 60)
     check(
         "12-8 HTTP 失败回退 websocket 且不改缓存",
         ok2 and sent2 and sent2[0][1] is False and sent2[0][2] is False
@@ -2082,7 +2025,18 @@ async def profile_tests():
     )
     check(
         "12-9 越界写下标被拒绝",
-        await client2.async_write_profile(boiler, 99, 1) is False,
+        await client2.async_write_profile(
+            boiler,
+            types.SimpleNamespace(key="bad", write=99, read=1, valid_values=()),
+            1,
+        )
+        is False,
+    )
+    # 1.4.2：回读缺项时拒绝整帧，不能把缺失位补 0 下发
+    check(
+        "12-9a 回读缺项拒绝整帧（不补 0）",
+        boiler.build_write([0, 1, 2]) == [],
+        boiler.build_write([0, 1, 2]),
     )
 
     # 实体：电源 / 下拉 / 数值 / 传感器
@@ -2131,6 +2085,68 @@ async def profile_tests():
     )
 
 
+    # 1.4.2：烟机整帧校验（照明 / 模式 / 风速 / 延时任一缺失或非法都拒绝整帧）
+    hood = profile_mod.match_profile(
+        {
+            const.CONF_DEVICE_TYPE: "吸油烟机",
+            const.CONF_MODEL: "CXW-310-L13Q",
+            const.CONF_SERIES: "310",
+        },
+        profiles,
+    )
+    hood465 = profile_mod.match_profile(
+        {const.CONF_DEVICE_TYPE: "吸油烟机", const.CONF_SERIES: "9999", const.CONF_MODEL: "CXW-200-X"},
+        profiles,
+    )
+    check(
+        "12-16 烟机按系列命中 492 / 默认 465 档案",
+        hood is not None and hood.id == "range_hood_492"
+        and hood465 is not None and hood465.id == "range_hood_465",
+        (hood and hood.id, hood465 and hood465.id),
+    )
+    hood_read = [0] * 19
+    hood_read[0], hood_read[1], hood_read[2], hood_read[3], hood_read[4] = 0, 1, 0, 0, 0
+    hood_read[5], hood_read[6], hood_read[8] = 1, 2, 0
+    hood_read[10], hood_read[11], hood_read[18] = 7, 8, 9
+    hood_client = ws.VanwardWSClient(
+        types.SimpleNamespace(),
+        {const.CONF_DEVICE_ID: "hood1", const.CONF_SERIES: "310"},
+        entry_id="hood1",
+    )
+    hood_client._read_status = list(hood_read)
+    frame = hood_client.range_hood_command(hood)
+    check(
+        "12-17 烟机控制帧按档案重排（照明在写 6）",
+        frame == [1, 0, 0, 0, 1, 2, 0, 7, 8, 9],
+        frame,
+    )
+    frame2 = hood_client.range_hood_command(hood, light=1)
+    check("12-18 只切照明不改风速", frame2[5] == 2 and frame2[6] == 1, frame2)
+    hood_read[5] = 2  # 模式非法（2 从不下发，不在允许值内）
+    hood_client._read_status = list(hood_read)
+    check("12-19 模式非法时拒绝整帧", hood_client.range_hood_command(hood) == [])
+    hood_read[5], hood_read[8] = 0, 100
+    hood_client._read_status = list(hood_read)
+    check("12-20 默认档案照明值为 100", hood_client.range_hood_command(hood465)[6] == 100)
+
+    # 关机发全 0 完整数组
+    hood_read[8] = 0
+    hood_client._read_status = list(hood_read)
+    sent_frames = []
+
+    async def fake_send(status, *, update_cache=True, http_fallback=True):
+        sent_frames.append(list(status))
+        return True
+
+    hood_client._async_send_update = fake_send
+    ok_off = await hood_client.async_set_range_hood(hood, power=0)
+    check(
+        "12-21 烟机关机发全 0 数组",
+        ok_off and sent_frames and set(sent_frames[-1]) == {0} and len(sent_frames[-1]) == 19,
+        sent_frames,
+    )
+
+
 # ================================================================ 13. 条目启动冒烟
 class _FakeConfig:
     def path(self, *parts):
@@ -2166,7 +2182,7 @@ class _FakeEntry:
         const.CONF_ALIAS: "厨房烟机",
         const.CONF_DEVICE_TYPE: "吸油烟机",
         const.CONF_MODEL: "CXW-310-L13Q",
-        const.CONF_SERIES: "480",
+        const.CONF_SERIES: "310",
         const.CONF_IS_WATER_HEATER: False,
         const.CONF_CONTROL_MODE: const.CONTROL_MODE_CLOUD,
     }
@@ -2445,7 +2461,11 @@ async def setup_smoke_tests():
     ok = await core.async_setup_entry(hass, entry)
     check("13-1 烟机条目能完成启动", ok is True, ok)
     info = hass.data.get(const.DOMAIN, {}).get(entry.entry_id) or {}
-    check("13-2 烟机没有档案，走云端电源", info.get("profile") is None, info.get("profile"))
+    check(
+        "13-2 烟机按系列命中烟机档案",
+        getattr(info.get("profile"), "id", None) == "range_hood_492",
+        getattr(info.get("profile"), "id", None),
+    )
     check(
         "13-3 非热水器平台含 number / button / switch",
         bool(hass.config_entries.platform_calls)
@@ -2471,7 +2491,7 @@ async def setup_smoke_tests():
             const.CONF_ALIAS: "采暖炉",
             const.CONF_DEVICE_TYPE: "燃气壁挂炉",
             const.CONF_MODEL: "L1PB26",
-            const.CONF_SERIES: "252",
+            const.CONF_SERIES: "B5",
             const.CONF_IS_WATER_HEATER: False,
             const.CONF_CONTROL_MODE: const.CONTROL_MODE_CLOUD,
         },
@@ -2650,6 +2670,97 @@ async def account_entry_tests():
     )
 
 
+# ================================================================ 16. 登录帧防护 / 账号失败重试
+async def auth_guard_tests():
+    class GuardHass:
+        def __init__(self):
+            self.data = {}
+            self.config_entries = types.SimpleNamespace(async_entries=lambda domain: [])
+
+        def async_create_task(self, coro):
+            coro.close()
+            return None
+
+    sess = ws.VanwardAccountSession(
+        GuardHass(), "13800000000", {const.CONF_MOBILE: "13800000000"}
+    )
+    sess._ws = None
+    sess._handle_frame(ws.pack_frame(ws.OP_LOGIN, {}))
+    check("16-1 空二进制登录帧不算登录成功", sess._login_ok is False, sess._login_ok)
+    sess._handle_frame(ws.pack_frame(ws.OP_LOGIN, {"Code": 0, "Devices": []}))
+    check("16-2 非空登录帧正常登录", sess._login_ok is True, sess._login_ok)
+
+    notified = []
+
+    async def fake_refresh():
+        raise ws.VanwardAuthError("密码错误")
+
+    async def fake_notify(err):
+        notified.append(str(err))
+
+    sess2 = ws.VanwardAccountSession(
+        GuardHass(), "13900000000", {const.CONF_MOBILE: "13900000000"}
+    )
+    sess2._async_refresh_token = fake_refresh
+    sess2._async_notify_auth_failure = fake_notify
+    for _ in range(ws.AUTH_MAX_RETRIES):
+        try:
+            await sess2._async_session()
+        except ws.VanwardError:
+            pass
+    check(
+        "16-3 连续 3 次登录失败后停连并只提示一次",
+        sess2._stop is True and len(notified) == 1 and sess2._auth_fail_count == 3,
+        (sess2._stop, notified, sess2._auth_fail_count),
+    )
+
+
+# ================================================================ 17. 管理员服务注册
+async def admin_service_tests():
+    """async_setup 必须用 helpers.service 的模块级函数注册管理员服务.
+
+    1.4.2 曾误写成 ``hass.services.async_register_admin_service``，
+    HA 的 ServiceRegistry 没有这个方法，整个集成 setup 直接 AttributeError。
+    """
+    calls = ADMIN_SERVICE_CALLS
+    calls.clear()
+
+    class FakeServices:
+        def has_service(self, domain, service):
+            return False
+
+    class FakeConfig:
+        def path(self, *parts):
+            return str(ROOT)
+
+    class FakeSetupHass:
+        def __init__(self):
+            self.data = {}
+            self.services = FakeServices()
+            self.config = FakeConfig()
+
+        async def async_add_executor_job(self, func, *args):
+            return func(*args)
+
+    ok = await core.async_setup(FakeSetupHass(), {})
+    schema = calls[0][3] if calls else None
+    required = (
+        [item.key for item in schema.schema if isinstance(item, Required)]
+        if schema is not None
+        else []
+    )
+    check(
+        "17-1 async_setup 通过模块级函数注册管理员服务",
+        ok is True
+        and len(calls) == 1
+        and calls[0][0] == const.DOMAIN
+        and calls[0][1] == const.SERVICE_SET_STATUS
+        and schema is not None
+        and required == [const.CONF_DEVICE_ID],
+        (calls, required),
+    )
+
+
 # ================================================================ 汇总
 async def main():
     await flow_tests()
@@ -2660,10 +2771,12 @@ async def main():
     await switch_tests()
     await scoping_tests()
     await profile_tests()
+    await auth_guard_tests()
     await shared_account_tests()
     await shared_setup_tests()
     await setup_smoke_tests()
     await account_entry_tests()
+    await admin_service_tests()
 
 
 asyncio.run(main())

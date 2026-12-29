@@ -139,26 +139,6 @@ MQTT_SENSOR_NAMES: Final = {
 }
 
 
-def is_range_hood(entry_data: dict) -> bool:
-    """是否烟机（品类名或型号前缀判断）."""
-    text = " ".join(
-        str(entry_data.get(key) or "")
-        for key in (CONF_DEVICE_TYPE, CONF_MODEL, CONF_SERIES)
-    ).upper()
-    return any(word in text for word in ("烟机", "油烟机", "CXW"))
-
-
-# 烟机控制帧字段（实测 CXW-310-L13Q）：控制帧 [0]=1 开 / 2 关，[1] 照明，
-# [4] 模式，[5] 风速 1~6，[6] 延时关机；回读 Status 下标为 1/2/5/6/8。
-RANGE_HOOD_MODES: Final = {1: "普通", 2: "爆炒", 3: "巡航增压"}
-RANGE_HOOD_MODE_BY_NAME: Final = {name: code for code, name in RANGE_HOOD_MODES.items()}
-RANGE_HOOD_SPEEDS: Final = tuple(f"{level}档" for level in range(1, 7))
-RANGE_HOOD_LIGHT_INDEX: Final = 2
-RANGE_HOOD_MODE_INDEX: Final = 5
-RANGE_HOOD_SPEED_INDEX: Final = 6
-RANGE_HOOD_DELAY_INDEX: Final = 8
-
-
 def mqtt_tail(entry_data: dict) -> str:
     """设备区分段：DeviceId 末 6 位（没有就退回 default）."""
     device_id = str(entry_data.get(CONF_DEVICE_ID) or "").strip()

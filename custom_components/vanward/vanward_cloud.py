@@ -3,13 +3,12 @@
 把「打开热水器 / 关闭热水器 / 设置温度」按 flows.json 的报文格式，
 以 HTTP POST 发送到 flows.json 里 http request 节点配置的地址。
 USER_ID / DEVICE_ID / NAMESPACE / messageId / timestamp / signature
-均由用户在添加集成时输入（见 config_flow.py 的三步向导）。
+均由用户在添加集成时输入（见 config_flow.py 的四屏向导）。
 """
 from __future__ import annotations
 
 import asyncio
 import logging
-from typing import Any
 
 import aiohttp
 from homeassistant.core import HomeAssistant
@@ -134,8 +133,3 @@ class VanwardCloudClient:
             self.last_error = str(err)
             _LOGGER.exception("云指令发送异常: %s(%s), %s", name, key, err)
         return False
-
-    @property
-    def available_commands(self) -> dict[str, Any]:
-        """返回当前指令集，便于调试."""
-        return self.commands.commands

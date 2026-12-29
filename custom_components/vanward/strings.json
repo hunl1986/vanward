@@ -5,7 +5,9 @@
             "no_new_device": "No new device to add. Every device on this Vanward account is already configured.",
             "account_not_ready": "The Vanward account connection is still starting. Try again in a few seconds; this wizard will not log in again and kick your existing devices offline.",
             "device_added": "{device} was added to the existing Vanward account entry",
-            "device_exists": "This device is already in the Vanward account entry"
+            "device_exists": "This device is already in the Vanward account entry",
+            "reauth_successful": "Vanward account re-authenticated",
+            "reauth_failed": "Could not find the Vanward account to re-authenticate"
         },
         "error": {
             "invalid_mobile": "Invalid mobile number, 11 digits required",
@@ -66,6 +68,13 @@
                     "name": "Name",
                     "mqtt_tls": "Use TLS (usually port 8883)"
                 }
+            },
+            "reauth_confirm": {
+                "title": "Vanward account needs re-login",
+                "description": "Vanward account {mobile} can no longer log in (password changed or credentials expired). Enter the current password to reconnect; devices on this account come back online automatically.{error_msg}",
+                "data": {
+                    "password": "Password"
+                }
             }
         }
     },
@@ -86,10 +95,7 @@
                 "description": "Device: {device}\nCurrent channel: {current} (local IP: {ip})\n\nCloud: over the Vanward cloud, works remotely, refreshes in about 1 s.\nLocal: over LAN UDP 7799, responds in about 0.5 s, requires a bound wired controller.{heaters_only}{power_help}",
                 "data": {
                     "control_mode": "Control channel",
-                    "reprobe": "Re-probe local IP (only when the IP changed)",
-                    "power_index": "Power index in the status array",
-                    "power_on_value": "Value when on",
-                    "power_off_value": "Value when off"
+                    "reprobe": "Re-probe local IP (only when the IP changed)"
                 }
             },
             "local_ip": {
@@ -105,7 +111,6 @@
         },
         "error": {
             "local_water_heater_only": "Local control is only available for water heaters. Pick cloud control for this device.",
-            "power_values_same": "Power-on value and power-off value cannot be the same, otherwise the switch cannot turn off.",
             "invalid_ip": "Invalid IPv4 address, e.g. 192.168.1.11",
             "select_or_ip": "Pick one of the detected water heaters, or enter its IP manually.",
             "local_no_response": "The water heater did not answer on port 7799. Check that the wired controller is bound and that Home Assistant is on the same network. Tick 'save anyway' to continue.",
@@ -162,24 +167,21 @@
             },
             "boost": {
                 "name": "Water boost"
-            },
-            "cloud_power": {
-                "name": "Cloud power"
             }
         }
     },
     "services": {
         "set_status": {
             "name": "Set cloud status",
-            "description": "Write one status index, or a whole status array, back to the Vanward cloud (for non-water-heater devices such as hoods).",
+            "description": "Admin only. Write one status index, or a whole status array, back to the Vanward cloud (non-water-heater devices such as hoods).",
             "fields": {
                 "entry_id": {
                     "name": "Config entry ID",
-                    "description": "Target an account entry; every non-water-heater device in that account is written. Use device_id when the account has more than one. When neither this nor device_id is set, only non-water-heater devices are written."
+                    "description": "Optional. Restrict the lookup to that account entry; usually specify device_id instead. Water heaters are rejected (use the climate entity / buttons)."
                 },
                 "device_id": {
                     "name": "Device ID",
-                    "description": "Target a device by its Vanward device id."
+                    "description": "Required. Target a device by its Vanward device id."
                 },
                 "index": {
                     "name": "Status index",

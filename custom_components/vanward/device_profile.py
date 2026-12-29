@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import json
 import logging
+import re
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Iterable
@@ -35,6 +36,14 @@ def _as_int(value: Any, default: int = 0) -> int:
         return int(value)
     except (TypeError, ValueError, OverflowError):
         return default
+
+
+def _status_int(value: Any) -> int | None:
+    """回读值转整数；云端偶尔给 "1.0" 这种浮点串，转不了返回 None."""
+    try:
+        return int(float(value))
+    except (TypeError, ValueError, OverflowError):
+        return None
 
 
 def _as_index(value: Any) -> int | None:
@@ -75,6 +84,23 @@ def _normalize(text: Any) -> str:
     return "".join(str(text or "").split()).upper()
 
 
+def _variant_tokens(values: Iterable[str]) -> set[str]:
+    """把 "L26SE/L26SEG" 这类合并写法拆成多个候选值.
+
+    App 里 260 系列既有 "L26SE" 也有 "L26SE/L26SEG" 的写法，
+    设备上报的系列只可能是其中一种，拆开比对才不会漏。
+    """
+    tokens: set[str] = set()
+    for item in values:
+        text = _normalize(item)
+        if not text:
+            continue
+        tokens.add(text)
+        if "/" in text:
+            tokens.update(part for part in text.split("/") if part)
+    return tokens
+
+
 @dataclass(frozen=True)
 class ProfileField:
     """档案里的一个字段（一个实体）."""
@@ -104,6 +130,10 @@ class ProfileField:
     # sensor：原始值 -> 文本（例如 0 待机 / 1 运行）
     value_map: dict[int, str] = field(default_factory=dict)
     enabled_default: bool = True
+    # 依赖设备开机：设备关机或电源位未知时，实体置灰并拒绝动作
+    requires_power: bool = False
+    # 只接受这些值（烟机模式 / 风速 / 照明等），回读越界就拒绝整帧
+    valid_values: tuple[int, ...] = ()
 
     @classmethod
     def from_dict(cls, raw: dict[str, Any]) -> "ProfileField":
@@ -143,6 +173,10 @@ class ProfileField:
             raise ValueError(f"字段 {key} 的 scale 必须大于 0")
         write = _as_index(raw.get("write"))
         read = _as_index(raw.get("read"))
+        raw_valid = raw.get("valid_values") or ()
+        if isinstance(raw_valid, str) or not isinstance(raw_valid, (list, tuple)):
+            raise ValueError(f"字段 {key} 的 valid_values 必须是数组")
+        valid_values = tuple(_as_int(item) for item in raw_valid)
         if write is not None and write < 0:
             raise ValueError(f"字段 {key} 的写下标不能为负数")
         if read is not None and read < 0:
@@ -169,6 +203,8 @@ class ProfileField:
             precision=_as_index(raw.get("precision")),
             value_map=value_map,
             enabled_default=_as_bool(raw.get("enabled_default"), True),
+            requires_power=_as_bool(raw.get("requires_power"), False),
+            valid_values=valid_values,
         )
 
 
@@ -182,8 +218,23 @@ class DeviceProfile:
     series: tuple[str, ...] = ()
     models: tuple[str, ...] = ()
     exclude_series: tuple[str, ...] = ()
+    # 是否允许用型号里的片段兜底识别系列。壁挂炉的单字母 / 短系列
+    # （L / H / PB2）会出现在 L1PB26 这类任意型号里，必须关掉，只认
+    # 设备上报的 Product.Series。
+    series_from_model: bool = True
     write_map: tuple[int | None, ...] = ()
     fields: tuple[ProfileField, ...] = ()
+    # 特殊控制帧：目前只有烟机（range_hood）需要按整帧校验后组帧下发
+    command: str = ""
+    # 关机必须发全 0 完整状态数组（烟机实测，短帧关机码不生效）
+    power_off_full_zero: bool = False
+    # 开机时回读缺失 / 为 0 的字段用这些安全值代替（例如烟机风速 0 → 2），
+    # 只在「从关机态开机」时使用，避免切换照明等操作顺手改风速。
+    on_defaults: dict[str, int] = field(default_factory=dict)
+    # 同分档案的优先级：数字大的优先，避免依赖文件名顺序
+    priority: int = 0
+    # 用户覆盖档案可以写 "disabled": true 停用某个内置档案
+    disabled: bool = False
     note: str = ""
     source: str = ""
 
@@ -221,6 +272,14 @@ class DeviceProfile:
                 raise ValueError(f"档案 {profile_id} 的 {key} 必须是数组")
             return tuple(str(item) for item in value)
 
+        raw_on_defaults = raw.get("on_defaults") or {}
+        if not isinstance(raw_on_defaults, dict):
+            raise ValueError(f"档案 {profile_id} 的 on_defaults 必须是对象")
+        on_defaults = {
+            str(key): _as_int(value)
+            for key, value in raw_on_defaults.items()
+        }
+
         return cls(
             id=profile_id,
             name=str(raw.get("name") or profile_id),
@@ -228,8 +287,14 @@ class DeviceProfile:
             series=str_tuple("series"),
             models=str_tuple("models"),
             exclude_series=str_tuple("exclude_series"),
+            series_from_model=_as_bool(raw.get("series_from_model"), True),
             write_map=write_map,
             fields=fields,
+            command=str(raw.get("command") or "").strip(),
+            power_off_full_zero=_as_bool(raw.get("power_off_full_zero"), False),
+            on_defaults=on_defaults,
+            priority=_as_int(raw.get("priority", 0), 0),
+            disabled=_as_bool(raw.get("disabled"), False),
             note=str(raw.get("note") or ""),
             source=str(raw.get("source") or ""),
         )
@@ -250,21 +315,60 @@ class DeviceProfile:
             _normalize(word) in haystack for word in self.types
         ):
             return False
-        if self.exclude_series and series in {
-            _normalize(word) for word in self.exclude_series
-        }:
+
+        def series_hit(values: tuple[str, ...], allow_model: bool = True) -> bool:
+            """系列命中：设备上报的系列完全一致，或型号里含该系列.
+
+            云端有些设备不上报 ``Series``，但型号里带系列（``CXW-310-L13Q``、
+            ``CXW-200-L26TF``）。只对 3 个字符以上的系列做型号包含比对，
+            避免壁挂炉单字母系列（S / L / H）在任意型号里误命中；1~2 个
+            字符的系列必须与设备上报的 Series 完全一致。
+            ``allow_model=False`` 的档案（壁挂炉）完全不看型号片段，只认
+            设备上报的 Product.Series，防止 ``L1PB26`` 里的 ``PB2`` 被误判。
+            """
+            tokens = _variant_tokens(values)
+            if not tokens:
+                return False
+            if series and series in tokens:
+                return True
+            if allow_model and model:
+                parts = {part for part in re.split(r"[^0-9A-Z]+", model) if part}
+                for token in tokens:
+                    if len(token) < 3:
+                        continue
+                    if token in parts:
+                        return True
+                    # 长系列（310 / L26SE / BF05）允许出现在型号中间：
+                    # CXW-310-L13Q、CXW-200-L26TF 这类型号只带系列不带分隔。
+                    if token in model:
+                        return True
             return False
-        # 系列 / 型号是「进一步限定」：档案里写了就必须完全对上，
-        # 设备没上报系列时不冒险套用。
-        if self.series and series not in {_normalize(word) for word in self.series}:
+
+        if self.exclude_series and series_hit(
+            self.exclude_series, self.series_from_model
+        ):
             return False
-        if self.models and model not in {_normalize(word) for word in self.models}:
+        # 系列 / 型号是「进一步限定」：档案里写了就必须对上。
+        # 同时写 series 和 models 时按「或」处理：这类档案通常是一份协议
+        # 覆盖多个系列 / 型号（例如净水器 483），设备只上报其中一种。
+        series_ok = (
+            series_hit(self.series, self.series_from_model) if self.series else False
+        )
+        model_ok = (
+            bool(model) and model in _variant_tokens(self.models)
+        ) if self.models else False
+        if self.series and self.models:
+            if not (series_ok or model_ok):
+                return False
+        elif self.series and not series_ok:
+            return False
+        elif self.models and not model_ok:
             return False
         return True
 
     def score(self, entry_data: dict[str, Any]) -> int:
         """越具体的档案分越高（系列 / 型号精确匹配优先于只看品类）."""
-        points = 0
+        points = self.priority
         if self.series:
             points += 4
         if self.models:
@@ -275,17 +379,73 @@ class DeviceProfile:
 
     # ------------------------------------------------------------ 读写
 
-    def build_write(self, read: Iterable[Any]) -> list[int]:
-        """按 ``write_map`` 把回读数组重排成写数组."""
+    def build_write(
+        self,
+        read: Iterable[Any],
+        skip_valid_keys: Iterable[str] = (),
+    ) -> list[int]:
+        """按 ``write_map`` 把回读数组重排成写数组.
+
+        返回空数组表示「不能安全下发」：映射下标越界、值不是整数，或
+        声明了 ``valid_values`` 的字段（烟机模式 / 风速等）在回读里缺失 / 越界。
+        调用方必须拒绝整帧，绝不能用 0 补齐，否则回读少几项时会把整包
+        无关字段（电源、风速、照明）一起写成 0。
+        """
         values = list(read)
         result: list[int] = []
-        for item in self.write_map:
+        for position, item in enumerate(self.write_map):
             if item is None:
+                # JSON 里显式 null 才表示「有意写常量 0」
                 result.append(0)
-            elif 0 <= item < len(values):
-                result.append(_as_int(values[item]))
-            else:
-                result.append(0)
+                continue
+            if item < 0 or item >= len(values):
+                _LOGGER.warning(
+                    "档案 %s 的 write_map[%s] 指向回读下标 %s，回读只有 %s 项，拒绝整帧",
+                    self.id,
+                    position,
+                    item,
+                    len(values),
+                )
+                return []
+            number = _status_int(values[item])
+            if number is None:
+                _LOGGER.warning(
+                    "档案 %s 的 write_map[%s] 回读值 %r 不是整数，拒绝整帧",
+                    self.id,
+                    position,
+                    values[item],
+                )
+                return []
+            result.append(number)
+
+        # 烟机的照明 / 模式 / 风速 / 延时：回读缺失或非法时不能猜默认值，
+        # 否则切换照明会顺带把模式、风速改掉。
+        # skip_valid_keys 仅供「烟机从关机态开机」使用：由档案 on_defaults
+        # 给出安全值，组帧时再覆盖，避免关机回读 0 把开机整帧卡死。
+        skipped = set(skip_valid_keys)
+        for item in self.fields:
+            if item.write is None or not item.valid_values:
+                continue
+            if item.key in skipped:
+                continue
+            if item.read is None or item.read >= len(values):
+                _LOGGER.warning(
+                    "档案 %s 的字段 %s 缺回读值（下标 %s），拒绝整帧",
+                    self.id,
+                    item.key,
+                    item.read,
+                )
+                return []
+            number = _status_int(values[item.read])
+            if number is None or number not in item.valid_values:
+                _LOGGER.warning(
+                    "档案 %s 的字段 %s 回读值 %r 不在允许值 %s 内，拒绝整帧",
+                    self.id,
+                    item.key,
+                    values[item.read],
+                    item.valid_values,
+                )
+                return []
         return result
 
     @property
@@ -326,6 +486,14 @@ def _load_file(path: Path) -> list[DeviceProfile]:
             _LOGGER.debug("跳过草稿档案 %s", item.get("id"))
             continue
         item.setdefault("source", path.name)
+        if item.get("disabled"):
+            # 允许用户覆盖档案只写 {"id": "...", "disabled": true} 停用内置档案
+            profile_id = str(item.get("id") or "").strip()
+            if profile_id:
+                profiles.append(
+                    DeviceProfile(id=profile_id, name=profile_id, disabled=True)
+                )
+            continue
         try:
             profiles.append(DeviceProfile.from_dict(item))
         except (TypeError, ValueError, AttributeError) as err:
@@ -350,6 +518,12 @@ def load_profiles(custom_dir: str | Path | None = None) -> list[DeviceProfile]:
 
     def _add(items: Iterable[DeviceProfile]) -> None:
         for item in items:
+            if item.disabled:
+                merged.pop(item.id, None)
+                if item.id in order:
+                    order.remove(item.id)
+                _LOGGER.debug("档案 %s 已被用户停用", item.id)
+                continue
             if item.id not in merged:
                 order.append(item.id)
             merged[item.id] = item

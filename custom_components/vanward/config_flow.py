@@ -58,9 +58,6 @@ from .const import (
     CONF_MODEL,
     CONF_MOBILE,
     CONF_MQTT_TLS,
-    CONF_POWER_INDEX,
-    CONF_POWER_OFF_VALUE,
-    CONF_POWER_ON_VALUE,
     CONF_REPROBE,
     CONF_SERIES,
     CONF_SW_VERSION,
@@ -69,9 +66,6 @@ from .const import (
     CONF_WS_DOMAIN,
     CONTROL_MODE_CLOUD,
     CONTROL_MODE_LOCAL,
-    DEFAULT_POWER_INDEX,
-    DEFAULT_POWER_OFF_VALUE,
-    DEFAULT_POWER_ON_VALUE,
     DOMAIN,
     mask_mobile,
 )
@@ -506,6 +500,90 @@ class ConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
         self._probe_note = ""
         self._ambiguous_scan = False
         self._existing_entry = None
+        self._reauth_mobile = ""
+
+    # -------------------------------------------------------------- 重新认证（凭据失效）
+    async def async_step_reauth(
+        self, entry_data: dict[str, Any] | None = None
+    ) -> FlowResult:
+        """账号密码失效时重新输入密码，不改变「添加集成」的四屏流程."""
+        data = dict(entry_data or {})
+        self._reauth_mobile = str(data.get(CONF_MOBILE) or "").strip()
+        if not self._reauth_mobile:
+            # 老条目可能只有 uuid，退回用 uuid 找账号
+            uuid = str(data.get(CONF_UUID) or "")
+            for entry in self.hass.config_entries.async_entries(DOMAIN):
+                if str(entry.data.get(CONF_UUID) or "") == uuid:
+                    self._reauth_mobile = str(
+                        entry.data.get(CONF_MOBILE) or ""
+                    ).strip()
+                    break
+        self.context["title_placeholders"] = {
+            "name": mask_mobile(self._reauth_mobile) or self._reauth_mobile
+        }
+        return await self.async_step_reauth_confirm()
+
+    async def async_step_reauth_confirm(
+        self, user_input: dict[str, Any] | None = None
+    ) -> FlowResult:
+        """只要求重新输入密码；成功后更新同一手机号下的所有条目."""
+        errors: dict[str, str] = {}
+        mobile = self._reauth_mobile
+        if user_input is not None:
+            password = str(user_input.get(CONF_PASSWORD) or "")
+            if not mobile:
+                return self.async_abort(reason="reauth_failed")
+            if not password:
+                errors[CONF_PASSWORD] = "invalid_password"
+            else:
+                try:
+                    account = await async_login(self.hass, mobile, password)
+                except VanwardAuthError as err:
+                    errors["base"] = "invalid_auth"
+                    self._login_error = str(err)
+                except VanwardConnectionError as err:
+                    errors["base"] = "cannot_connect"
+                    self._login_error = str(err)
+                except VanwardError as err:
+                    errors["base"] = "cannot_connect"
+                    self._login_error = str(err)
+                except Exception as err:  # noqa: BLE001 - 不把异常抛给前端
+                    _LOGGER.exception("万和重新认证失败")
+                    errors["base"] = "unknown"
+                    self._login_error = str(err)
+                else:
+                    entries = [
+                        entry
+                        for entry in self.hass.config_entries.async_entries(DOMAIN)
+                        if str(entry.data.get(CONF_MOBILE) or "") == mobile
+                    ]
+                    for entry in entries:
+                        self.hass.config_entries.async_update_entry(
+                            entry,
+                            data={
+                                **entry.data,
+                                CONF_MOBILE: mobile,
+                                CONF_ACCOUNT_PASSWORD: password,
+                                CONF_UUID: account.get(CONF_UUID, entry.data.get(CONF_UUID)),
+                                CONF_TOKEN: account.get(CONF_TOKEN, entry.data.get(CONF_TOKEN)),
+                                CONF_WS_DOMAIN: account.get(
+                                    CONF_WS_DOMAIN, entry.data.get(CONF_WS_DOMAIN)
+                                ),
+                            },
+                        )
+                        self.hass.async_create_task(
+                            self.hass.config_entries.async_reload(entry.entry_id)
+                        )
+                    return self.async_abort(reason="reauth_successful")
+        return self.async_show_form(
+            step_id="reauth_confirm",
+            data_schema=vol.Schema({vol.Required(CONF_PASSWORD): str}),
+            errors=errors,
+            description_placeholders={
+                "mobile": mask_mobile(mobile) or mobile,
+                "error_msg": self._login_error,
+            },
+        )
 
     # -------------------------------------------------------------- 第 1 屏：登录
     async def async_step_user(
@@ -574,7 +652,9 @@ class ConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                         if str(device.get(CONF_DEVICE_ID) or "") not in configured
                     ]
                     if not self._devices:
-                        return self.async_abort(reason="already_configured")
+                        # 与 README 一致：账号下没有新设备就回到账号选择页，
+                        # 仍然可以在那里选「➕ 使用其它万和账号登录」。
+                        return await self.async_step_account()
                     _LOGGER.info(
                         "万和账号 %s 登录成功：云端共 %s 台设备（热水器 %s 台），待添加 %s 台",
                         mask_mobile(mobile),
@@ -1019,11 +1099,6 @@ class ConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
             CONF_FID: str(device.get(CONF_FID) or ""),
             **mqtt_data,
         }
-        if not water_heater:
-            # 非热水器：先给一组「电源」默认映射，可在「配置」里改
-            device_data.setdefault(CONF_POWER_INDEX, DEFAULT_POWER_INDEX)
-            device_data.setdefault(CONF_POWER_ON_VALUE, DEFAULT_POWER_ON_VALUE)
-            device_data.setdefault(CONF_POWER_OFF_VALUE, DEFAULT_POWER_OFF_VALUE)
 
         label = (
             str(device.get(CONF_ALIAS) or "").strip()
@@ -1168,7 +1243,6 @@ class VanwardOptionsFlow(config_entries.OptionsFlow):
             current = CONTROL_MODE_CLOUD
         errors: dict[str, str] = {}
 
-        power_extra: dict[str, int] = {}
         if user_input is not None:
             mode = str(user_input.get(CONF_CONTROL_MODE) or CONTROL_MODE_CLOUD)
             reprobe = bool(user_input.get(CONF_REPROBE, False))
@@ -1176,29 +1250,6 @@ class VanwardOptionsFlow(config_entries.OptionsFlow):
                 mode = CONTROL_MODE_CLOUD
             if mode == CONTROL_MODE_LOCAL and not is_wh:
                 errors[CONF_CONTROL_MODE] = "local_water_heater_only"
-            if not is_wh:
-                power_extra = {
-                    CONF_POWER_INDEX: _safe_int(
-                        user_input.get(CONF_POWER_INDEX), DEFAULT_POWER_INDEX, 0, 63
-                    ),
-                    CONF_POWER_ON_VALUE: _safe_int(
-                        user_input.get(CONF_POWER_ON_VALUE),
-                        DEFAULT_POWER_ON_VALUE,
-                        0,
-                        255,
-                    ),
-                    CONF_POWER_OFF_VALUE: _safe_int(
-                        user_input.get(CONF_POWER_OFF_VALUE),
-                        DEFAULT_POWER_OFF_VALUE,
-                        0,
-                        255,
-                    ),
-                }
-                if (
-                    power_extra[CONF_POWER_ON_VALUE]
-                    == power_extra[CONF_POWER_OFF_VALUE]
-                ):
-                    errors[CONF_POWER_OFF_VALUE] = "power_values_same"
             if not errors:
                 if mode == CONTROL_MODE_LOCAL:
                     # 条目里已经保存过 IP / fId 时直接复用，不再重新探测。
@@ -1217,7 +1268,6 @@ class VanwardOptionsFlow(config_entries.OptionsFlow):
                     mode,
                     str(data.get(CONF_DEVICE_IP) or ""),
                     str(data.get(CONF_FID) or ""),
-                    power_extra if not is_wh else None,
                 )
 
         options = {
@@ -1232,37 +1282,6 @@ class VanwardOptionsFlow(config_entries.OptionsFlow):
         }
         if is_wh:
             fields[vol.Optional(CONF_REPROBE, default=False)] = bool
-        if not is_wh:
-            fields[
-                vol.Optional(
-                    CONF_POWER_INDEX,
-                    default=_safe_int(
-                        data.get(CONF_POWER_INDEX), DEFAULT_POWER_INDEX, 0, 63
-                    ),
-                )
-            ] = int
-            fields[
-                vol.Optional(
-                    CONF_POWER_ON_VALUE,
-                    default=_safe_int(
-                        data.get(CONF_POWER_ON_VALUE),
-                        DEFAULT_POWER_ON_VALUE,
-                        0,
-                        255,
-                    ),
-                )
-            ] = int
-            fields[
-                vol.Optional(
-                    CONF_POWER_OFF_VALUE,
-                    default=_safe_int(
-                        data.get(CONF_POWER_OFF_VALUE),
-                        DEFAULT_POWER_OFF_VALUE,
-                        0,
-                        255,
-                    ),
-                )
-            ] = int
         schema = vol.Schema(fields)
         return self.async_show_form(
             step_id="init",
@@ -1275,7 +1294,7 @@ class VanwardOptionsFlow(config_entries.OptionsFlow):
                 "heaters_only": "" if is_wh else "\n这台设备不是热水器，只能使用云端控制。",
                 "power_help": ""
                 if is_wh
-                else "\n\n云端控制这些设备靠「整包状态回传」：下面填写电源在状态数组里的下标和开 / 关值（默认下标 1，开 1，关 0）。\n其它功能（风量、照明等）可用服务 vanward.set_status 按下标下发，先用「云端状态」传感器看 status_N 判断含义。",
+                else "\n\n这台设备的品类已有内置档案，电源、风速、照明等实体由档案自动生成，不需要再填电源下标。\n如果某个型号还没收录档案，只会显示「云端状态」传感器；可先用它在属性里查看 status_N，再用服务 vanward.set_status 按下标下发（管理员服务，需填 device_id）。",
             },
         )
 
@@ -1366,9 +1385,8 @@ class VanwardOptionsFlow(config_entries.OptionsFlow):
         mode: str,
         ip: str,
         fid: str,
-        extra: dict[str, int] | None = None,
     ) -> FlowResult:
-        """写回选中设备并重载集成，让新通道立即生效."""
+        """写回选中设备并安排条目重载."""
         entry = self.entry
         index = self._device_index()
         data = dict(entry.data)
@@ -1380,8 +1398,6 @@ class VanwardOptionsFlow(config_entries.OptionsFlow):
         device[CONF_CONTROL_MODE] = mode
         device[CONF_DEVICE_IP] = ip or ""
         device[CONF_FID] = fid or ""
-        if extra:
-            device.update(extra)
         devices[index] = device
         data[CONF_DEVICES] = devices
         if index == 0:
@@ -1389,10 +1405,7 @@ class VanwardOptionsFlow(config_entries.OptionsFlow):
             data[CONF_CONTROL_MODE] = mode
             data[CONF_DEVICE_IP] = ip or ""
             data[CONF_FID] = fid or ""
-            if extra:
-                data.update(extra)
         self.hass.config_entries.async_update_entry(entry, data=data)
-        _schedule_reload(self.hass, entry.entry_id)
         _LOGGER.info(
             "控制方式已更新：%s｜%s｜%s｜IP %s",
             entry.title,
@@ -1400,6 +1413,7 @@ class VanwardOptionsFlow(config_entries.OptionsFlow):
             "本地控制" if mode == CONTROL_MODE_LOCAL else "云端控制",
             ip or "未填写",
         )
+        _schedule_reload(self.hass, entry.entry_id)
         return self.async_create_entry(title="", data={})
 
 

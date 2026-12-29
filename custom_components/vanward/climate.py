@@ -12,6 +12,7 @@ from homeassistant.components.climate import (
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import ATTR_TEMPERATURE, UnitOfTemperature
 from homeassistant.core import HomeAssistant, callback
+from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from homeassistant.helpers.dispatcher import async_dispatcher_connect
 
@@ -90,6 +91,8 @@ class VanwardWaterHeaterClimate(ClimateEntity):
         self._attr_unique_id = entity_unique_id(entry_data, "climate")
         self._attr_device_info = device_info
         self._hvac_mode = HVACMode.OFF
+        # 是否已经收到过电源状态；未知时不要因为默认 OFF 就拒绝调温
+        self._power_known = False
         self._current_temp = None
         # 本地协议的设定温度档位从 35℃ 起（48 以上跳 50/55/60/65）
         self._attr_min_temp = 35 if self._local_mode else 30
@@ -191,6 +194,7 @@ class VanwardWaterHeaterClimate(ClimateEntity):
             _LOGGER.warning("没有可用的云端通道，开关指令未下发")
             return
         self._hvac_mode = hvac_mode
+        self._power_known = True
         # 同步给共享状态，温度快捷按钮据此判断是否允许调温
         self.state_store.set_power(hvac_mode == HVACMode.HEAT)
         self.async_write_ha_state()
@@ -203,6 +207,12 @@ class VanwardWaterHeaterClimate(ClimateEntity):
         """更新状态并按当前控制通道下发温度指令."""
         if temperature is None:
             return
+        # 已经确认关机时不允许调温：本地 UDP 的 ensure_power_on 会顺手开机，
+        # 云端写温度带 power=0 设备也不会执行，表现和快捷按钮不一致。
+        if self._power_known and self._hvac_mode != HVACMode.HEAT:
+            raise HomeAssistantError(
+                "热水器处于关闭状态，不能设置温度；请先打开热水器"
+            )
         if self._local_mode and (
             self.local_client is None or not self.local_client.available
         ):
@@ -268,6 +278,7 @@ class VanwardWaterHeaterClimate(ClimateEntity):
         changed = False
 
         if "switch" in state:
+            self._power_known = True
             if state["switch"] == "打开" and self._hvac_mode != HVACMode.HEAT:
                 self._hvac_mode = HVACMode.HEAT
                 changed = True
@@ -315,9 +326,18 @@ class VanwardWaterHeaterClimate(ClimateEntity):
                 temp = float(payload)
             except ValueError:
                 return
+            if self._power_known and self._hvac_mode != HVACMode.HEAT:
+                _LOGGER.warning("热水器关闭中，MQTT 温度指令已忽略；请先打开热水器")
+                return
             if self._attr_min_temp <= temp <= self._attr_max_temp:
                 self._apply_temperature(temp)
         elif topic == self._topics.get("switch_38"):
+            if self._power_known and self._hvac_mode != HVACMode.HEAT:
+                _LOGGER.warning("热水器关闭中，38℃ 快捷指令已忽略")
+                return
             self._apply_temperature(38)
         elif topic == self._topics.get("switch_42"):
+            if self._power_known and self._hvac_mode != HVACMode.HEAT:
+                _LOGGER.warning("热水器关闭中，42℃ 快捷指令已忽略")
+                return
             self._apply_temperature(42)

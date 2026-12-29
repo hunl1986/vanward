@@ -5,7 +5,9 @@
             "no_new_device": "没有可添加的新设备：这个万和账号下的设备都已经添加过了",
             "account_not_ready": "这个万和账号的连接还在建立，请等十几秒后再添加；为避免把现有设备踢下线，向导不会重复登录。",
             "device_added": "「{device}」已添加到现有的万和账号条目",
-            "device_exists": "这台设备已经在万和账号条目里了"
+            "device_exists": "这台设备已经在万和账号条目里了",
+            "reauth_successful": "万和账号已重新认证",
+            "reauth_failed": "没有找到需要重新认证的万和账号"
         },
         "error": {
             "invalid_mobile": "手机号格式不正确，请填 11 位数字的手机号",
@@ -66,6 +68,13 @@
                     "name": "名称",
                     "mqtt_tls": "启用 TLS（通常端口 8883）"
                 }
+            },
+            "reauth_confirm": {
+                "title": "万和账号需要重新登录",
+                "description": "万和账号 {mobile} 已无法登录（密码被修改或凭据失效）。请输入当前密码重新连接，重新认证成功后该账号下的设备会自动恢复在线。{error_msg}",
+                "data": {
+                    "password": "密码"
+                }
             }
         }
     },
@@ -119,9 +128,6 @@
             },
             "boost": {
                 "name": "水增压"
-            },
-            "cloud_power": {
-                "name": "云端电源"
             }
         }
     },
@@ -142,10 +148,7 @@
                 "description": "当前设备：{device}\n当前控制方式：{current}（本地 IP：{ip}）\n\n云端控制：走万和云，可远程，约 1 秒刷新。\n本地控制：走局域网 UDP 7799，约 0.5 秒响应，需要已绑定原厂浴控器。{heaters_only}{power_help}",
                 "data": {
                     "control_mode": "控制方式",
-                    "reprobe": "重新探测本地 IP（仅 IP 变更时勾选）",
-                    "power_index": "电源在状态数组里的下标",
-                    "power_on_value": "开值",
-                    "power_off_value": "关值"
+                    "reprobe": "重新探测本地 IP（仅 IP 变更时勾选）"
                 }
             },
             "local_ip": {
@@ -161,7 +164,6 @@
         },
         "error": {
             "local_water_heater_only": "本地控制只支持热水器。这台设备请选择「云端控制」。",
-            "power_values_same": "开值和关值不能相同，否则这个电源开关无法关闭。",
             "invalid_ip": "IP 地址格式不正确，例如 192.168.1.11",
             "select_or_ip": "请从下拉框选择检测到的这台热水器，或手动填写它的 IP。",
             "local_no_response": "热水器在 7799 端口没有应答。请确认浴控器已绑定、HA 与热水器在同一网段；确实要保存可勾选「无应答也保存」。",
@@ -171,15 +173,15 @@
     "services": {
         "set_status": {
             "name": "万和 · 通用云端写状态",
-            "description": "把状态写回万和云。非热水器（油烟机、灶具等）没有公开字段表，可以传 index + value 改一项，或直接传完整 status 数组；先用「云端状态」传感器的 status_0…status_39 属性判断哪一项是你要的功能。",
+            "description": "管理员专用。把一项状态下标或完整状态数组写回万和云（非热水器设备，如烟机）。",
             "fields": {
                 "entry_id": {
                     "name": "配置条目",
-                    "description": "填账号条目的 entry_id 时，会发给该账号下所有非热水器设备；账号下有多台非热水器时建议改用 device_id。留空且不填 device_id 时只对非热水器设备生效。"
+                    "description": "可选。填账号条目的 entry_id 时只在该账号内查找设备，一般直接用 device_id 精确指定。填热水器会被拒绝（热水器请用 climate 实体 / 按钮）。"
                 },
                 "device_id": {
                     "name": "万和设备号",
-                    "description": "按万和云里的设备号筛选设备。"
+                    "description": "必填。按万和云里的设备号指定要写入的设备。"
                 },
                 "index": {
                     "name": "状态下标",

@@ -2,7 +2,22 @@
   "id": "boiler_252",
   "name": "壁挂炉（252 系列）",
   "types": ["壁挂炉"],
-  "note": "写 15 项，来自 APK 壁挂炉控制组件的 copyOb.Status[...] 赋值；回读下标来自 pN_ 字段绑定（p12_BathSetTemp、p14_HeatSetTemp、p17_HeatMode…）。",
+  "series": [
+    "S", "L", "H",
+    "T", "Y", "GB1S/YB1S",
+    "E", "AB",
+    "U", "V", "EU",
+    "B5", "VB5/SB5",
+    "MT", "D",
+    "PB2", "CB1", "YB3", "MD", "CD-1/EC-1", "PB5", "PB2/PB2S", "CB1/CB1S/RB1S",
+    "DB4L", "DB4LS", "NB4LS", "ES",
+    "NB4L", "EL",
+    "NB4",
+    "WB5"
+  ],
+  "exclude_series": ["B6", "YBS", "TESTING BGL"],
+  "series_from_model": false,
+  "note": "写 15 项，来自 APK 壁挂炉控制组件（模块 252）的 copyOb.Status[...]；回读下标来自 pN_ 字段绑定。series 取自 App 壁挂炉模式页对 Product.Series 的判断，单字母 / 短系列只认设备上报的 Series，不从型号片段兜底（否则 L1PB26 里的 PB2 会误命中）；B6 / YBS / TESTING BGL 在 App 里走别的控制组件，这里排除。",
   "write_map": [1, 12, 14, 0, 17, 5, 26, null, null, null, 29, 30, 31, 35, 36],
   "fields": [
     {

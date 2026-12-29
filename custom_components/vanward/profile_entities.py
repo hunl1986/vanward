@@ -6,8 +6,9 @@
 * 下发优先走万和云 HTTP ``sendCtrlCommandToDevice``，失败自动回退 websocket；
 * 回读统一来自 ``signal_state_update`` 里的 ``raw``（完整 Status 数组）。
 
-写成功后只在本地副本上改一位做「乐观刷新」，等设备下一次推送再校正，
-不会把整包写数组当成回读数组污染状态。
+写成功后由 ws 侧把这一位同步进本地回读并广播 ``signal_state_update``：
+同一台设备的档案实体、档案传感器、云端状态传感器会一起刷新，
+不会被操作的那个实体也能立即看到新状态；设备下一次推送再校正。
 """
 from __future__ import annotations
 
@@ -23,6 +24,7 @@ from homeassistant.components.sensor import (
 )
 from homeassistant.components.switch import SwitchEntity
 from homeassistant.core import callback
+from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers.dispatcher import async_dispatcher_connect
 
 from . import entity_unique_id
@@ -67,15 +69,24 @@ class _ProfileEntityBase:
         if not field.enabled_default:
             self._attr_entity_registry_enabled_default = False
         self._raw: list = []
+        # 依赖开机的功能（照明 / 模式 / 风速 / 延时 …）要知道电源位
+        power_field = profile.field_by_key("power")
+        self._power_read = power_field.read if power_field is not None else None
+        self._power_on_value = power_field.on_value if power_field is not None else 1
+        self._power_on: bool | None = None
 
     @property
     def available(self) -> bool:
-        """云端连接断开时置为不可用（状态与下发都依赖 websocket）.
+        """云端连接断开时置为不可用；声明了 requires_power 的功能还要设备开机.
 
         短暂断线由 ``ws_client.available`` 的宽限期兜住，避免实体在重连
         空档里闪成不可用。
         """
-        return self.ws_client is not None and self.ws_client.available
+        if self.ws_client is None or not self.ws_client.available:
+            return False
+        if self._field.requires_power and self._power_on is not True:
+            return False
+        return True
 
     async def async_added_to_hass(self) -> None:
         """Subscribe to state updates."""
@@ -105,6 +116,11 @@ class _ProfileEntityBase:
         if not isinstance(raw, list):
             return
         self._raw = list(raw)
+        if self._power_read is None:
+            self._power_on = True
+        else:
+            value = self._read_raw(self._power_read)
+            self._power_on = None if value is None else value == self._power_on_value
         if self._refresh_from_raw():
             self.async_write_ha_state()
 
@@ -140,7 +156,7 @@ class _ProfileEntityBase:
         self._raw[index] = int(value)
 
     async def _async_write(self, index: int | None, value: int) -> bool:
-        """按档案整包下发一位."""
+        """按档案整包下发一位（字段定义一起交给 ws，便于整帧校验）."""
         try:
             index = int(index) if index is not None else None
         except (TypeError, ValueError, OverflowError):
@@ -151,7 +167,18 @@ class _ProfileEntityBase:
         if self.ws_client is None:
             _LOGGER.warning("云端未连接，%s 未下发", self._attr_name)
             return False
-        ok = await self.ws_client.async_write_profile(self._profile, index, value)
+        # 声明了 valid_values 的字段（烟机模式 / 风速 / 照明 / 延时）先挡住非法值
+        if self._field.valid_values and value not in self._field.valid_values:
+            _LOGGER.warning(
+                "%s 的下发值 %s 不在允许值 %s 内，已拒绝",
+                self._attr_name,
+                value,
+                self._field.valid_values,
+            )
+            return False
+        ok = await self.ws_client.async_write_profile(
+            self._profile, self._field, value
+        )
         if not ok:
             _LOGGER.warning(
                 "%s 下发失败：云端未连接，或还没收到设备状态（等几秒再试）",
@@ -183,11 +210,19 @@ class ProfileSwitch(_ProfileEntityBase, SwitchEntity):
 
     @property
     def is_on(self) -> bool | None:
-        """当前开关状态."""
+        """当前开关状态.
+
+        照明类字段的「开」在有些型号是 1、有些是 100、HO8B 还可能是 2，
+        所以除精确匹配 on_value 外，只要回读非 0 也视为打开。
+        """
         value = self._read_raw(self._field.read)
         if value is None:
             return None
-        return value == self._field.on_value
+        if value == self._field.on_value:
+            return True
+        if self._field.key == "light" and value != self._field.off_value:
+            return True
+        return False
 
     @property
     def extra_state_attributes(self) -> dict:
@@ -204,7 +239,10 @@ class ProfileSwitch(_ProfileEntityBase, SwitchEntity):
 
     async def _async_apply(self, value: int, is_on: bool) -> None:
         if not await self._async_write(self._field.write, value):
-            return
+            raise HomeAssistantError(
+                f"{self._attr_name}下发失败：云端未连接、还没收到设备状态，"
+                "或回读字段缺失/不在允许范围内；请等状态刷新后重试"
+            )
         self._set_local_raw(self._field.read, value)
         self.async_write_ha_state()
         _LOGGER.info(
@@ -237,11 +275,13 @@ class ProfileSelect(_ProfileEntityBase, SelectEntity):
     async def async_select_option(self, option: str) -> None:
         """切换选项."""
         if option not in self._field.options:
-            _LOGGER.warning("%s 不认识选项 %s，已忽略", self._attr_name, option)
-            return
+            raise HomeAssistantError(f"{self._attr_name}不认识选项 {option}")
         value = self._field.options[option]
         if not await self._async_write(self._field.write, value):
-            return
+            raise HomeAssistantError(
+                f"{self._attr_name}切换失败：云端未连接、还没收到设备状态，"
+                "或回读字段缺失/不在允许范围内；请等状态刷新后重试"
+            )
         self._set_local_raw(self._field.read, value)
         self.async_write_ha_state()
         _LOGGER.info(
@@ -304,7 +344,10 @@ class ProfileNumber(_ProfileEntityBase, NumberEntity):
         if self._field.maximum is not None:
             raw = min(raw, int(round(float(self._field.maximum) / scale)))
         if not await self._async_write(self._field.write, raw):
-            return
+            raise HomeAssistantError(
+                f"{self._attr_name}设置失败：云端未连接、还没收到设备状态，"
+                "或回读字段缺失/不在允许范围内；请等状态刷新后重试"
+            )
         self._set_local_raw(self._field.read, raw)
         self.async_write_ha_state()
         _LOGGER.info(
@@ -373,7 +416,10 @@ class ProfileButton(_ProfileEntityBase, ButtonEntity):
     async def async_press(self) -> None:
         """按下：写 press_value，设备自己复位."""
         if not await self._async_write(self._field.write, self._field.press_value):
-            return
+            raise HomeAssistantError(
+                f"{self._attr_name}触发失败：云端未连接、还没收到设备状态，"
+                "或回读字段缺失/不在允许范围内；请等状态刷新后重试"
+            )
         _LOGGER.info(
             "%s 已触发（档案 %s，写 %s = %s）",
             self._attr_name,

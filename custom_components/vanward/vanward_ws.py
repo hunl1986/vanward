@@ -42,6 +42,7 @@ from .const import (
     CONF_TOKEN,
     CONF_UUID,
     CONF_WS_DOMAIN,
+    DOMAIN,
     HEARTBEAT_INTERVAL,
     LOGIN_URL,
     OP_DEVICE_HEARTBEAT,
@@ -58,6 +59,9 @@ from .const import (
 from .mqtt_client import signal_connection_update, signal_state_update
 
 _LOGGER = logging.getLogger(__name__)
+
+# 账号登录（密码）连续失败多少次后停止重试，提示用户重新配置
+AUTH_MAX_RETRIES = 3
 
 _HTTP_TIMEOUT = aiohttp.ClientTimeout(total=20)
 # 控制请求要尽快失败好回退 websocket，别让实体动作卡 20 秒
@@ -433,6 +437,14 @@ _TYPE_KEYS = (
     "Name",
     "name",
 )
+
+
+def _status_int(value: Any) -> int | None:
+    """回读值转整数；云端偶尔给 "1.0" 这类浮点串，转不了返回 None."""
+    try:
+        return int(float(value))
+    except (TypeError, ValueError, OverflowError):
+        return None
 
 
 def _first_str(source: Any, keys: tuple[str, ...]) -> str:
@@ -837,6 +849,17 @@ class VanwardWSClient:
         self._notify_connection()
         _LOGGER.info("万和云断线超过 %s 秒，设备标记为离线", OFFLINE_GRACE_SECONDS)
 
+    def _force_offline(self) -> None:
+        """立即置为离线（账号密码连续失败停连时用），不等宽限期."""
+        self._login_ok = False
+        self._online = False
+        self._cancel_offline_task()
+        if self._read_status is None:
+            self._dispatch_offline_only()
+        else:
+            self._dispatch_state()
+        self._notify_connection()
+
     @property
     def online(self) -> bool:
         """设备是否在线（最近一次登录响应里的 isOnline）."""
@@ -1014,6 +1037,14 @@ class VanwardWSClient:
                 if getattr(self, "_session", None) is None:
                     self.hass.async_create_task(self._async_close())
                 return
+            if not isinstance(payload, dict) or not payload:
+                # 空二进制登录帧（没有 Code、没有 Devices）绝不能当成登录成功：
+                # 以前这里会直接 _mark_login_ok()，实体显示「云端可用」但永远
+                # 收不到设备状态，控制全部假成功。
+                _LOGGER.error("万和云登录响应为空二进制帧，不视为登录成功（断开重连）")
+                if getattr(self, "_session", None) is None:
+                    self.hass.async_create_task(self._async_close())
+                return
             # 登录成功（哪怕这次响应里没带本设备）就重置退避并撤销离线判定
             self._mark_login_ok()
             for item in _device_items(payload):
@@ -1074,34 +1105,80 @@ class VanwardWSClient:
         self._write_status = self._build_write_status(self._read_status)
         self._dispatch_state()
 
-    def _build_write_status(self, read: list[int]) -> list[int]:
-        """读状态（36 项）按官方 App / 社区逆向往写状态（19 项）.""" 
+    def _build_write_status(self, read: list[int]) -> list[int] | None:
+        """读状态按官方 App 反序列化成写状态（19 项）.
 
-        def idx(index: int) -> int:
-            return int(read[index]) if index < len(read) else 0
-
-        return [
-            idx(_READ_POWER),
-            idx(_READ_MODE),
-            idx(_READ_SET_TEMP),
-            idx(_READ_WATER_FLOW),
-            idx(_READ_UNKNOWN_4),
-            idx(_READ_CRUISE),
-            idx(_READ_CRUISE_TEMP),
-            idx(_READ_UNKNOWN_20),
-            idx(_READ_UNKNOWN_21),
-            idx(_READ_APPOINT),
-            idx(_READ_UNKNOWN_34),
-            idx(_READ_RESERVE),
+        回读数组比写数组短时，优先沿用上一次写数组里同一位置的旧值，
+        避免每帧都把缺失项写成 0。关键控制位（电源 / 模式 / 温度 / 零冷水
+        / 预约 / 水流量）如果从来没读到过，直接返回 None，拒绝下发，等设备
+        上报完整状态后再控制；只有尾部几个未知保留位允许退回 0。
+        """
+        critical = {
+            _READ_POWER,
+            _READ_MODE,
+            _READ_SET_TEMP,
+            _READ_WATER_FLOW,
+            _READ_UNKNOWN_4,
+            _READ_CRUISE,
+            _READ_CRUISE_TEMP,
+            _READ_UNKNOWN_20,
+            _READ_UNKNOWN_21,
+            _READ_APPOINT,
+            _READ_UNKNOWN_34,
+            _READ_RESERVE,
+        }
+        indexes = [
+            _READ_POWER,
+            _READ_MODE,
+            _READ_SET_TEMP,
+            _READ_WATER_FLOW,
+            _READ_UNKNOWN_4,
+            _READ_CRUISE,
+            _READ_CRUISE_TEMP,
+            _READ_UNKNOWN_20,
+            _READ_UNKNOWN_21,
+            _READ_APPOINT,
+            _READ_UNKNOWN_34,
+            _READ_RESERVE,
             # 官方 App 19 项写数组的后 7 位；前 12 位与旧版完全一致
-            idx(_READ_UNKNOWN_30),
-            idx(_READ_UNKNOWN_31),
-            idx(_READ_UNKNOWN_32),
-            idx(_READ_UNKNOWN_38),
-            idx(_READ_UNKNOWN_39),
-            idx(_READ_UNKNOWN_40),
-            idx(_READ_UNKNOWN_47),
+            _READ_UNKNOWN_30,
+            _READ_UNKNOWN_31,
+            _READ_UNKNOWN_32,
+            _READ_UNKNOWN_38,
+            _READ_UNKNOWN_39,
+            _READ_UNKNOWN_40,
+            _READ_UNKNOWN_47,
         ]
+        previous_status = getattr(self, "_write_status", None)
+        previous = (
+            list(previous_status)
+            if isinstance(previous_status, list)
+            and len(previous_status) == len(indexes)
+            else None
+        )
+        result: list[int] = []
+        missing: list[int] = []
+        for position, index in enumerate(indexes):
+            if index < len(read):
+                number = _status_int(read[index])
+                if number is not None:
+                    result.append(number)
+                    continue
+            if previous is not None:
+                result.append(previous[position])
+                continue
+            if index in critical:
+                missing.append(index)
+            result.append(0)
+        if missing:
+            if not getattr(self, "_write_missing_warned", False):
+                self._write_missing_warned = True
+                _LOGGER.warning(
+                    "设备状态缺少关键下标 %s，已暂停写控制；等设备上报完整状态后自动恢复",
+                    missing,
+                )
+            return None
+        return result
 
     def _dispatch_state(self) -> None:
         """把状态换算成实体用的字典，通过 dispatcher 发给各平台."""
@@ -1281,9 +1358,11 @@ class VanwardWSClient:
             "Series": self._series,
         }
         if not await self._async_send_payload(payload):
-            # ws 短暂断开时 App 同款 HTTP 接口仍可用，避免空调/开关控制直接失败
-            if not await self._async_send_status_http_compat(new_status):
-                return False
+            # 热水器只走 ws：App 的热水器控制不使用 sendCtrlCommandToDevice，
+            # 那条 HTTP 接口即使返回 Code=ok 设备也不会执行，容易造成“界面变了、
+            # 设备没动”的假成功，所以这里不再回退 HTTP。
+            _LOGGER.warning("云端未连接，热水器指令未下发：字段 %s = %s", index, value)
+            return False
         # 只有发送成功才改缓存，失败时保持原状态等重试
         self._write_status = new_status
         if (
@@ -1417,143 +1496,279 @@ class VanwardWSClient:
             return await self.async_send_status_http(status[:12])
         return False
 
-    async def async_write_profile(self, profile, index: int, value: int) -> bool:
-        """按档案改一位并整包下发（HTTP 优先，失败回退 websocket）."""
+    async def async_write_profile(self, profile, field, value: int) -> bool:
+        """按档案改一位并整包下发（HTTP 优先，失败回退 websocket）.
+
+        ``field`` 是档案里的 ``ProfileField``：烟机走整帧组装（先校验照明 /
+        模式 / 风速 / 延时再发），其它品类按 ``write_map`` 重排整包。
+        下发成功后把这一位同步进本地回读并 ``_dispatch_state()``，
+        让同一台设备的其它实体（传感器 / 其它开关）一起刷新，而不是只
+        刷新被操作的那一个实体。
+        """
         if not self._read_status:
             _LOGGER.warning("还没收到设备状态，档案控制已忽略；等一次状态推送后重试")
             return False
+        key = str(getattr(field, "key", "") or "")
         try:
-            index = int(index)
             value = int(value)
         except (TypeError, ValueError, OverflowError):
             return False
+
+        # 烟机：10 项整帧，任一字段缺失 / 非法就拒绝整帧
+        if getattr(profile, "command", "") == "range_hood":
+            return await self.async_set_range_hood(profile, **{key: value})
+
         status = profile.build_write(self._read_status)
         if not status:
-            _LOGGER.warning("档案 %s 没有定义 write_map，无法下发", getattr(profile, "id", ""))
+            _LOGGER.warning(
+                "档案 %s 的回读缺项或越界，拒绝下发（不补齐 0）",
+                getattr(profile, "id", ""),
+            )
+            return False
+        index = getattr(field, "write", None)
+        if index is None:
+            _LOGGER.warning("档案 %s 的字段 %s 没有写下标，已忽略", profile.id, key)
             return False
         if index < 0 or index >= len(status):
             _LOGGER.warning(
                 "档案 %s 的写下标 %s 超出写数组长度 %s，已忽略",
-                getattr(profile, "id", ""),
+                profile.id,
                 index,
                 len(status),
             )
             return False
-        status[index] = value
 
+        # 关机必须发全 0 完整状态数组的品类（烟机实测短帧关机码不生效）
+        if (
+            key == "power"
+            and getattr(profile, "power_off_full_zero", False)
+            and value == int(getattr(field, "off_value", 0))
+        ):
+            ok = await self._async_send_update(
+                [0] * len(self._read_status), update_cache=False
+            )
+            if ok:
+                self._mirror_read_status(getattr(field, "read", None), value)
+                self._dispatch_state()
+            return ok
+
+        status[index] = value
         if await self.async_send_status_http(status):
             _LOGGER.info(
                 "已通过 HTTP 下发档案 %s：写 %s = %s（共 %s 项）",
-                getattr(profile, "id", ""),
+                profile.id,
                 index,
                 value,
                 len(status),
             )
-            return True
-        _LOGGER.debug("HTTP 控制未成功，回退 websocket 整包下发")
-        # HTTP 已经试过一次，websocket 失败时不要再走一遍 HTTP，
-        # 避免同一个失败请求重复打两轮拖慢实体动作。
-        ok = await self._async_send_update(
-            status, update_cache=False, http_fallback=False
-        )
-        if ok:
+        else:
+            _LOGGER.debug("HTTP 控制未成功，回退 websocket 整包下发")
+            # HTTP 已经试过一次，websocket 失败时不要再走一遍 HTTP，
+            # 避免同一个失败请求重复打两轮拖慢实体动作。
+            ok = await self._async_send_update(
+                status, update_cache=False, http_fallback=False
+            )
+            if not ok:
+                return False
             _LOGGER.info(
                 "已通过 websocket 下发档案 %s：写 %s = %s（共 %s 项）",
-                getattr(profile, "id", ""),
+                profile.id,
                 index,
                 value,
                 len(status),
             )
-        return ok
+        # 乐观回填 + 广播：档案实体、档案传感器、云端状态传感器一起刷新
+        self._mirror_read_status(getattr(field, "read", None), value)
+        self._dispatch_state()
+        return True
 
-    # -------------------------------------------------------------- 烟机专用控制帧（实测）
-    def range_hood_command(self, **changes: int) -> list[int]:
-        """按当前回读值组 10 项烟机控制帧.
+    # -------------------------------------------------------------- 烟机控制帧
+    def _mirror_read_status(self, index: int | None, value: int) -> None:
+        """把刚下发的一位同步进本地回读数组（越界 / 非法直接跳过）."""
+        if self._read_status is None or index is None:
+            return
+        try:
+            index = int(index)
+            value = int(value)
+        except (TypeError, ValueError, OverflowError):
+            return
+        if index < 0 or index >= len(self._read_status):
+            return
+        self._read_status[index] = value
 
-        实测（CXW-310-L13Q）：[0]=1 开机 / 2 关机，[1]=照明，[4]=模式，
-        [5]=风速 1~6，[6]=延时关机；对应回读 Status 的下标 1/2/5/6/8。
+    @staticmethod
+    def _range_hood_required_fields() -> tuple[str, ...]:
+        """烟机整帧必须齐全的字段（缺一项就拒绝整帧）."""
+        return ("power", "light", "delay", "mode", "speed")
+
+    def range_hood_command(self, profile=None, **changes: int) -> list[int]:
+        """按档案 + 当前回读值组烟机控制帧；任一项缺失 / 非法就返回空数组.
+
+        万和 App 的 10 项烟机写数组（模块 465 / 492，回读 1,2,3,4,5,6,8,10,11,15|18）：
+        ``[0]=电源 0 关 1 开``、``[1]=延时关机``、``[2]/[3]=联动位``、
+        ``[4]=模式``、``[5]=风速 1~6``、``[6]=照明``。
+
+        以前回读缺失时会把模式默认成 1、风速默认成 2，于是只切照明也会
+        顺手改风速；现在任何一项读不出来或不在允许范围内都直接拒绝整帧，
+        由上层报错，让用户等状态推送后再试。
         """
         read = self._read_status or []
+        if profile is None or not read:
+            _LOGGER.warning("烟机缺少设备档案或还没收到状态，整帧已拒绝")
+            return []
+        if getattr(profile, "command", "") != "range_hood":
+            _LOGGER.warning("档案 %s 不是烟机档案，整帧已拒绝", getattr(profile, "id", ""))
+            return []
 
-        def idx(index: int, default: int = 0) -> int:
-            if index < len(read):
-                try:
-                    return int(read[index])
-                except (TypeError, ValueError, OverflowError):
-                    return default
-            return default
+        # 从关机态开机：关机时设备常把模式 / 风速回读成 0，严格校验会把
+        # 开机帧直接卡死。只在这种情况下用档案 on_defaults 的安全值兜底，
+        # 其它操作（开灯、调风速、延时）仍然要求所有字段合法，避免串改。
+        defaults: dict[str, int] = {}
+        if (
+            _status_int(changes.get("power")) == 1
+            and not self._range_hood_power_on(profile)
+        ):
+            defaults = {
+                key: int(value)
+                for key, value in getattr(profile, "on_defaults", {}).items()
+                if key in self._range_hood_required_fields()
+            }
 
-        values = {
-            "power": 1,
-            "light": 1 if idx(2) else 0,
-            "mode": idx(5) or 1,
-            "speed": idx(6) or 2,
-            "delay": 1 if idx(8) else 0,
-        }
-        for key, value in changes.items():
-            if value is None:
-                continue
-            try:
-                values[key] = int(value)
-            except (TypeError, ValueError, OverflowError):
-                _LOGGER.warning("烟机控制字段 %s 不是整数：%s，已忽略整帧", key, value)
+        # 先按 write_map 组帧：照明 / 模式 / 风速 / 延时的回读值越界会在这里被拒
+        frame = profile.build_write(read, skip_valid_keys=defaults)
+        if not frame:
+            _LOGGER.warning("烟机回读缺项或字段非法，整帧已拒绝（不补默认值）")
+            return []
+
+        values: dict[str, int] = {}
+        for key in self._range_hood_required_fields():
+            field = profile.field_by_key(key)
+            if field is None or field.read is None:
+                _LOGGER.warning("烟机档案 %s 缺字段 %s，整帧已拒绝", profile.id, key)
                 return []
-        return [
-            values["power"],
-            values["light"],
-            0,
-            0,
-            values["mode"],
-            values["speed"],
-            values["delay"],
-            0,
-            0,
-            0,
-        ]
+            number = _status_int(
+                read[field.read] if 0 <= field.read < len(read) else None
+            )
+            if number is None:
+                if key in defaults:
+                    values[key] = defaults[key]
+                    continue
+                _LOGGER.warning("烟机字段 %s 回读缺失，整帧已拒绝", key)
+                return []
+            if field.valid_values and number not in field.valid_values:
+                if key in defaults:
+                    values[key] = defaults[key]
+                    continue
+                _LOGGER.warning(
+                    "烟机字段 %s 回读值 %s 不在允许值 %s 内，整帧已拒绝",
+                    key,
+                    number,
+                    field.valid_values,
+                )
+                return []
+            values[key] = number
 
-    async def async_set_range_hood(self, **changes: int) -> bool:
-        """下发烟机控制帧（开机 / 照明 / 模式 / 风速 / 延时）."""
+        for key, raw_value in changes.items():
+            if key not in values:
+                _LOGGER.warning("烟机控制字段 %s 不在档案里，整帧已拒绝", key)
+                return []
+            number = _status_int(raw_value)
+            field = profile.field_by_key(key)
+            if number is None:
+                _LOGGER.warning("烟机控制字段 %s 不是整数：%s，整帧已拒绝", key, raw_value)
+                return []
+            if field is None or field.write is None:
+                # 只读字段（例如默认档案里模式码不明确）不允许从外部改
+                _LOGGER.warning("烟机字段 %s 在档案里是只读的，整帧已拒绝", key)
+                return []
+            if field.valid_values and number not in field.valid_values:
+                _LOGGER.warning(
+                    "烟机控制字段 %s 的值 %s 不在允许值 %s 内，整帧已拒绝",
+                    key,
+                    number,
+                    field.valid_values,
+                )
+                return []
+            values[key] = number
+
+        # 电源：回读允许 0 开 / 1 关 / 2 待机；用户主动改电源时只接受 0 / 1，
+        # 待机码 2 只能原样带回，不能由外部写进去（避免把烟机打到待机）。
+        if values["power"] not in (0, 1, 2):
+            _LOGGER.warning(
+                "烟机电源回读值 %s 不合法（只支持 0 / 1 / 2），整帧已拒绝",
+                values["power"],
+            )
+            return []
+        if "power" in changes and values["power"] not in (0, 1):
+            _LOGGER.warning(
+                "烟机电源控制值 %s 不合法（只支持 0 / 1），整帧已拒绝",
+                values["power"],
+            )
+            return []
+
+        for key, number in values.items():
+            field = profile.field_by_key(key)
+            if field is None or field.write is None:
+                continue
+            frame[field.write] = number
+        return frame
+
+    async def async_set_range_hood(self, profile=None, **changes: int) -> bool:
+        """下发烟机控制帧：先整帧校验，再按「开机改一位 / 关机发全 0」下发."""
         if not self._read_status:
             _LOGGER.warning("还没收到烟机状态，控制指令已忽略；等一次状态推送后重试")
             return False
-        power_cmd = changes.get("power")
-        if power_cmd is None:
+
+        if "power" in changes:
+            power_value = _status_int(changes["power"])
+            if power_value is None:
+                _LOGGER.warning("烟机电源字段不是整数：%s，已忽略", changes["power"])
+                return False
+            if power_value == 0:
+                # 实测：关机必须发全 0 完整状态数组，10 项短帧的关机码不生效。
+                # 这里保持实测可用的长度；开机帧按 App 的 10 项写数组下发。
+                ok = await self._async_send_update(
+                    [0] * len(self._read_status), update_cache=False
+                )
+                if ok:
+                    self._mirror_read_status(
+                        getattr(profile.field_by_key("power"), "read", None), 0
+                    )
+                    self._dispatch_state()
+                    _LOGGER.info("烟机已关机（全 0 状态数组）")
+                return ok
+        elif not self._range_hood_power_on(profile):
             # 没有显式带电源字段：只有烟机已经开机才允许改其它功能
-            if not self._range_hood_power_on():
-                _LOGGER.warning("烟机已关闭，请先打开电源再操作其它功能")
-                return False
-        else:
-            try:
-                requested_power = int(power_cmd)
-            except (TypeError, ValueError, OverflowError):
-                _LOGGER.warning("烟机电源字段不是整数：%s，已忽略", power_cmd)
-                return False
-            if requested_power != 1:
-                # 实测关机必须发全 0 完整状态数组，10 项短帧的关机码不生效。
-                return await self.async_set_range_hood_power(False)
-        command = self.range_hood_command(**changes)
+            _LOGGER.warning("烟机已关闭，请先打开电源再操作其它功能")
+            return False
+
+        command = self.range_hood_command(profile, **changes)
         if not command:
             return False
-        return await self._async_send_update(command, update_cache=False)
+        ok = await self._async_send_update(command, update_cache=False)
+        if ok:
+            # 整帧下发后把所有档案字段按写数组回填到回读数组，
+            # 包括开机兜底的风速 / 模式，保证同一台设备的其它实体一起刷新。
+            for field in getattr(profile, "fields", ()):
+                if field.write is None or field.read is None:
+                    continue
+                if field.write >= len(command):
+                    continue
+                self._mirror_read_status(field.read, command[field.write])
+            self._dispatch_state()
+            _LOGGER.info("烟机指令已下发：%s", changes)
+        return ok
 
-    def _range_hood_power_on(self) -> bool:
-        """回读电源位（Status[1]）."""
+    def _range_hood_power_on(self, profile=None) -> bool:
+        """按档案电源位判断烟机是否开机."""
         read = self._read_status or []
-        if len(read) < 2:
+        if profile is None:
             return False
-        try:
-            return bool(int(read[1]))
-        except (TypeError, ValueError, OverflowError):
+        field = profile.field_by_key("power")
+        if field is None or field.read is None or field.read >= len(read):
             return False
-
-    async def async_set_range_hood_power(self, on: bool) -> bool:
-        """烟机开关：开机用短控制帧，关机用全 0 状态（实测关机码单独下发不生效）."""
-        if not self._read_status:
-            _LOGGER.warning("还没收到烟机状态，开关指令已忽略；等一次状态推送后重试")
-            return False
-        if on:
-            return await self.async_set_range_hood(power=1)
-        return await self.async_write_status([0] * len(self._read_status))
+        value = _status_int(read[field.read])
+        return value is not None and value == field.on_value
 
     async def async_set_status_index(
         self, index: int, value: int, *, update_cache: bool = True
@@ -1611,6 +1826,9 @@ class VanwardAccountSession:
         self._last_ok = 0.0
         self._fail_count = 0
         self._retry_delay = 10
+        # 账号密码登录连续失败计数：到 AUTH_MAX_RETRIES 次就停连、提示重新配置
+        self._auth_fail_count = 0
+        self._auth_notified = False
         # 服务端可能把设备分批放在多个登录帧里，全部缓存并回放给后加入的条目
         self._login_frames: list[bytes] = []
         self._devices: list[dict[str, Any]] = []
@@ -1791,6 +2009,21 @@ class VanwardAccountSession:
         """刷新 token -> 连接 -> 登录 -> 持续收包，并把帧广播给各条目."""
         try:
             await self._async_refresh_token()
+        except VanwardAuthError as err:
+            # 账号密码本身失效（改密 / 被风控）：不能每 5 分钟无限重试，
+            # 连续 3 次就停连并提示用户重新配置（reauth）
+            self._auth_fail_count += 1
+            _LOGGER.warning(
+                "万和账号 %s 登录失败（连续第 %s 次 / 共 %s 次会暂停）：%s",
+                mask_mobile(self._mobile) or self.key,
+                self._auth_fail_count,
+                AUTH_MAX_RETRIES,
+                err,
+            )
+            if self._auth_fail_count >= AUTH_MAX_RETRIES:
+                await self._async_notify_auth_failure(err)
+                self._stop = True
+            raise
         except VanwardError as err:
             _LOGGER.debug("刷新 token 失败，直接用现有 token 连接：%s", err)
 
@@ -1836,6 +2069,66 @@ class VanwardAccountSession:
                 client._schedule_offline()
             self._notify_connections()
 
+    async def _async_notify_auth_failure(self, err: Exception) -> None:
+        """连续登录失败：发持久通知 + 拉起 reauth，等用户重新配置."""
+        if self._auth_notified:
+            return
+        self._auth_notified = True
+        mobile = mask_mobile(self._mobile) or self.key
+        title = "万和账号需要重新登录"
+        message = (
+            f"万和账号 {mobile} 连续 {self._auth_fail_count} 次登录失败。\n\n"
+            f"最后一次错误：{err}\n\n"
+            "请在「设置 → 设备与服务 → 万和智能」里点击「重新配置」重新输入账号密码，"
+            "或重载该集成。重新登录前云端连接已暂停，设备显示为不可用。"
+        )
+        try:
+            from homeassistant.components import persistent_notification
+
+            persistent_notification.async_create(
+                self.hass,
+                message,
+                title=title,
+                notification_id=f"vanward_auth_{self.key}",
+            )
+        except Exception:  # noqa: BLE001 - 通知失败不影响停连
+            _LOGGER.debug("创建万和登录失败通知失败", exc_info=True)
+        _LOGGER.error("%s：%s", title, message.replace("\n", " "))
+        # 立即把该账号下的设备置为离线，避免停连后实体还停留在“可用”外观
+        for client in list(self._members.values()):
+            try:
+                client._force_offline()
+            except Exception:  # noqa: BLE001 - 置灰失败不影响通知与 reauth
+                _LOGGER.debug("标记万和设备离线失败", exc_info=True)
+        for entry in self.hass.config_entries.async_entries(DOMAIN):
+            if str(entry.data.get(CONF_MOBILE) or "") != self._mobile:
+                continue
+            starter = getattr(entry, "async_start_reauth", None)
+            if starter is None:
+                continue
+            try:
+                self.hass.async_create_task(starter(self.hass))
+            except TypeError:
+                # 老版本 HA 的 async_start_reauth 不带 hass 参数
+                self.hass.async_create_task(starter())
+            except Exception:  # noqa: BLE001
+                _LOGGER.debug("启动万和 reauth 失败", exc_info=True)
+            return
+
+    def _reset_auth_failure(self) -> None:
+        """登录成功后清零失败计数，并清掉之前的失败通知."""
+        if self._auth_notified:
+            try:
+                from homeassistant.components import persistent_notification
+
+                persistent_notification.async_dismiss(
+                    self.hass, f"vanward_auth_{self.key}"
+                )
+            except Exception:  # noqa: BLE001
+                pass
+        self._auth_fail_count = 0
+        self._auth_notified = False
+
     async def _async_heartbeat(self, ws: aiohttp.ClientWebSocketResponse) -> None:
         """定时发心跳，断了自己退出让主循环重连."""
         try:
@@ -1871,10 +2164,15 @@ class VanwardAccountSession:
                 _LOGGER.error("万和云登录被拒绝：%s（刷新 token 后重连）", text)
                 self.hass.async_create_task(self._async_close())
                 return
+            if not isinstance(payload, dict) or not payload:
+                _LOGGER.error("万和云登录响应为空二进制帧，不视为登录成功（断开重连）")
+                self.hass.async_create_task(self._async_close())
+                return
             self._login_ok = True
             self._last_ok = time.monotonic()
             self._retry_delay = 10
             self._fail_count = 0
+            self._reset_auth_failure()
             first_frame = not self._login_frames
             self._login_frames.append(raw)
             # 设备多时首批帧不能丢，后加入的条目要能回放到自己的最新状态
