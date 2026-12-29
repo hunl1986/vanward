@@ -64,13 +64,8 @@
 ### 2. 油烟机（CXW 系列，云端）
 
 | 项目 | 说明 |
-|---|---|
-| 控制通道 | 仅云端 |
-| 已实测机型 | `CXW-310-L13Q`（系列 310，命中 `range_hood_492`） |
-| 控制帧 | 10 项短数组 |
-| 关机方式 | 下发全 0 的完整状态数组 |
 
-**实体**（由 `profiles/range_hood_492.json` / `range_hood_465.json` 提供）
+命中`range_hood_492.json` 、 `range_hood_465.json`档案后创建以下实体：
 
 | 类型 | 实体 | 能做什么 |
 |---|---|---|
@@ -202,10 +197,8 @@ App 里 318 / H08、J950A、J852A、BF01L36T 等系列走的是另外几个控�
 
 ### HACS
 
-1. HACS → 集成 → 右上角 ⋮ → **自定义存储库**；
-2. 地址填 `https://github.com/hunl1986/vanward`，类别选 **Integration**；
-3. 搜索「万和」或「万和热水器」→ 下载；
-4. **重启 Home Assistant**。
+1. HACS → 搜索「万和」→ 下载；
+2. **重启 Home Assistant**。
 
 需要 Home Assistant **2024.6.0 或更高版本**（与 `hacs.json` 一致）。集成依赖 `paho-mqtt>=1.6.1,<3.0`，由 Home Assistant 自动安装；只有配置了 MQTT 服务器才会实际使用。
 
@@ -232,8 +225,6 @@ App 里 318 / H08、J950A、J852A、BF01L36T 等系列走的是另外几个控�
 ---
 
 ## 五、添加设备
-
-`设置 → 设备与服务 → 添加集成 → 搜索「万和」`
 
 ### 首次添加
 
@@ -360,11 +351,7 @@ POST /api/user/sendCtrlCommandToDevice
 
 表单只有 `uuid` / `token` / `deviceId` / `command`，`command` 是 `Status` 的逗号串。HTTP 失败会自动回退 WebSocket 整包下发。**下发成功后会把这一位同步进本地回读并广播给同一台设备的所有实体**：档案开关 / 下拉 / 数值、档案传感器、云端状态传感器一起刷新，不再只刷新刚点的那一个实体；设备 `0x22` 推送到达后再校正。
 
-### 用户覆盖与草稿
 
-- 用户覆盖：`<HA 配置目录>/vanward_profiles/*.json`，同 `id` 会覆盖内置档案，改完重载集成。
-- 草稿：`custom_components/vanward/profiles/generated/*.json`，带 `"_draft": true` 的档案启动时会跳过。
-- 档案加载失败不会阻止集成启动，只是相关设备退回通用能力。
 
 ### 生成新档案
 
