@@ -23,6 +23,7 @@ from .const import (
     BATH_MODES,
     CONF_IS_WATER_HEATER,
     CONTROL_MODE_LOCAL,
+    water_heater_controls_enabled,
 )
 from .mqtt_client import signal_connection_update, signal_state_update
 from .profile_entities import ProfileSelect
@@ -52,6 +53,9 @@ async def async_setup_entry(
                 )
             # 没有档案的品类只保留「云端状态」传感器，不建控制实体
             all_entities.extend(entities)
+            continue
+        if not water_heater_controls_enabled(entry_data):
+            # 未验证的热水器只有 sensor，不建卫浴模式选择器。
             continue
         all_entities.append(
             VanwardBathModeSelect(

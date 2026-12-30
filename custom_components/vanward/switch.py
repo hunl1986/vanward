@@ -25,6 +25,7 @@ from . import entity_unique_id, iter_entry_devices
 from .const import (
     CONF_IS_WATER_HEATER,
     CONTROL_MODE_LOCAL,
+    water_heater_controls_enabled,
 )
 from .mqtt_client import signal_connection_update, signal_state_update
 from .profile_entities import ProfileSwitch
@@ -51,6 +52,9 @@ async def async_setup_entry(
                 )
             # 没有档案的品类只保留「云端状态」传感器：写数组下标含义未知，
             # 不再默认用下标 1 / 开 1 / 关 0 去猜一个「云端电源」。
+            continue
+        if not water_heater_controls_enabled(entry_data):
+            # 未验证的热水器只有 sensor，不建单巡航 / 水增压。
             continue
 
         args = (

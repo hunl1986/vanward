@@ -77,6 +77,7 @@ from .const import (
     mask_mobile,
     mqtt_tail,
     mqtt_topics,
+    water_heater_controls_enabled,
 )
 
 _LOGGER = logging.getLogger(__name__)
@@ -450,6 +451,7 @@ async def _async_setup_device_entry(hass: HomeAssistant, entry) -> bool:
     hass.data.setdefault(DOMAIN, {})
 
     is_water_heater = bool(entry.data.get(CONF_IS_WATER_HEATER, True))
+    water_heater_control = water_heater_controls_enabled(entry.data)
     control_mode = str(entry.data.get(CONF_CONTROL_MODE) or CONTROL_MODE_CLOUD)
     if not is_water_heater:
         control_mode = CONTROL_MODE_CLOUD
@@ -482,8 +484,10 @@ async def _async_setup_device_entry(hass: HomeAssistant, entry) -> bool:
                 profile.write_length,
             )
 
-    # 本设备专用的 MQTT 主题（带设备号尾号，多台热水器互不覆盖）
-    entry_topics = mqtt_topics(entry.data) if is_water_heater else {}
+    # 本设备专用的 MQTT 主题（带设备号尾号，多台热水器互不覆盖）。
+    # 只有已实机验证的热水器才开放命令主题；只读热水器连状态发布也不启用，
+    # 避免 MQTT 自动发现里还留着能写设备的开关 / 温度主题。
+    entry_topics = mqtt_topics(entry.data) if water_heater_control else {}
 
     # 先把运行时字典挂到 hass.data：MQTT / UDP / ws 任何一个启动到一半失败，
     # 外层 _async_release_entry_resources 都能按这个 key 找到并回收已启动的资源。
@@ -499,7 +503,7 @@ async def _async_setup_device_entry(hass: HomeAssistant, entry) -> bool:
     # MQTT 服务器（第 4 屏填写过才启用）
     mqtt_client = None
     mqtt_host = str(entry.data.get(CONF_HOST) or "").strip()
-    if is_water_heater and mqtt_host:
+    if water_heater_control and mqtt_host:
         try:
             mqtt_port = int(entry.data.get(CONF_PORT) or 1883)
         except (TypeError, ValueError):
@@ -527,7 +531,7 @@ async def _async_setup_device_entry(hass: HomeAssistant, entry) -> bool:
                 pass
             mqtt_client = None
         runtime["mqtt_client"] = mqtt_client
-        if mqtt_client is not None and is_water_heater:
+        if mqtt_client is not None and water_heater_control:
             try:
                 await hass.async_add_executor_job(
                     _send_discovery_configs, mqtt_client, entry.data
@@ -611,7 +615,7 @@ async def _async_setup_device_entry(hass: HomeAssistant, entry) -> bool:
 
     # MQTT 状态发布统一挂在本条目的状态信号上：本地 UDP 与云端 ws 都能发，
     # 不会出现「云端控制时 MQTT 永远没有状态」的问题。
-    if mqtt_client is not None and is_water_heater:
+    if mqtt_client is not None and water_heater_control:
         entry.async_on_unload(
             async_dispatcher_connect(
                 hass,
@@ -630,6 +634,7 @@ async def _async_setup_device_entry(hass: HomeAssistant, entry) -> bool:
         "entry_data": dict(entry.data),
         "mqtt_topics": entry_topics,
         "is_water_heater": is_water_heater,
+        "water_heater_control": water_heater_control,
         "control_mode": control_mode,
         "profile": profile,
         "account_entry_id": getattr(entry, "account_entry_id", entry.entry_id),
@@ -637,7 +642,7 @@ async def _async_setup_device_entry(hass: HomeAssistant, entry) -> bool:
 
     _LOGGER.info(
         "万和设备已启动：%s（%s）｜%s｜%s",
-        entry.data.get(CONF_ALIAS) or entry.data.get(CONF_DEVICE_ID) or entry.title,
+        entry.data.get(CONF_ALIAS) or entry.data.get(CONF_DEVICE_ID) or _mask_title(entry.title),
         entry.data.get(CONF_DEVICE_ID) or "无设备号",
         "本地控制（UDP 7799）" if control_mode == CONTROL_MODE_LOCAL else "云端控制",
         "热水器"
@@ -661,7 +666,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         # （同账号其他正常设备）一起 setup 失败。
         _LOGGER.warning(
             "账号条目 %s 里有 %s 台设备缺少 device_id，已跳过",
-            entry.title,
+            _mask_title(entry.title),
             len(invalid),
         )
         devices = [item for item in devices if item.get(CONF_DEVICE_ID)]
@@ -738,7 +743,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
 
     _LOGGER.info(
         "万和账号条目已启动：%s｜%s 台设备",
-        entry.title,
+        _mask_title(entry.title),
         len(device_keys),
     )
     return True

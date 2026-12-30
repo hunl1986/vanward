@@ -1310,7 +1310,7 @@ class VanwardOptionsFlow(config_entries.OptionsFlow):
                 "heaters_only": "" if is_wh else "\n这台设备不是热水器，只能使用云端控制。",
                 "power_help": ""
                 if is_wh
-                else "\n\n这台设备的品类已有内置档案，电源、风速、照明等实体由档案自动生成，不需要再填电源下标。\n如果某个型号还没收录档案，只会显示「云端状态」传感器；可先用它在属性里查看 status_N，再用服务 vanward.set_status 按下标下发（管理员服务，需填 device_id）。",
+                else "\n\n只有已实机验证的型号才会由档案自动生成电源、风速、照明等可写实体；未验证的品类 / 型号只显示只读状态传感器，不会创建电源、风速、照明实体，也不需要再填电源下标。\n确需排障时，可先用「云端状态」属性查看 status_N，再用管理员服务 vanward.set_status 按下标下发（必须填 device_id）。",
             },
         )
 

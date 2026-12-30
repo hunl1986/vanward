@@ -17,7 +17,7 @@ from homeassistant.helpers.dispatcher import async_dispatcher_connect
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 
 from . import entity_unique_id, iter_entry_devices
-from .const import CONTROL_MODE_LOCAL
+from .const import CONTROL_MODE_LOCAL, water_heater_controls_enabled
 from .mqtt_client import signal_connection_update, signal_state_update
 from .profile_entities import ProfileButton
 
@@ -42,6 +42,9 @@ async def async_setup_entry(
                     ProfileButton(hass, data, device_key, profile, item)
                     for item in profile.fields_for("button")
                 )
+            continue
+        if not water_heater_controls_enabled(data.get("entry_data") or {}):
+            # 未验证的热水器只有 sensor，不建 38 / 42 ℃ 按钮。
             continue
         all_entities.extend(
             VanwardPresetButton(

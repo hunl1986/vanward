@@ -156,8 +156,8 @@ class ProfileField:
             for label, value in raw_options.items()
         }
         value_map = {
-            _as_int(value): str(label)
-            for label, value in raw_value_map.items()
+            _as_int(raw_value): str(label)
+            for raw_value, label in raw_value_map.items()
         }
         minimum = _as_float(raw.get("min"))
         maximum = _as_float(raw.get("max"))

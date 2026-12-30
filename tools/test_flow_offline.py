@@ -382,6 +382,20 @@ check("3-1 热水器识别", cf.is_water_heater(HEATER))
 check("3-2 油烟机识别", cf.device_kind(HOOD) == "抽油烟机", cf.device_kind(HOOD))
 check("3-3 油烟机不是热水器", not cf.is_water_heater(HOOD))
 check("3-4 类型为空不再兜底成热水器", not cf.is_water_heater(LEGACY) and cf.device_kind(LEGACY) == "未知设备", cf.device_kind(LEGACY))
+check(
+    "3-7 只有实测型号 JSLQ27-LS5W16 开放热水器控制",
+    const.water_heater_controls_enabled({**HEATER, const.CONF_IS_WATER_HEATER: True})
+    and not const.water_heater_controls_enabled(
+        {**HEATER, const.CONF_MODEL: "JSQ30-16", const.CONF_IS_WATER_HEATER: True}
+    ),
+)
+check(
+    "3-8 电热水器仍算热水器但只读",
+    cf.is_water_heater({**HEATER, const.CONF_DEVICE_TYPE: "电热水器", const.CONF_MODEL: "E60-1"})
+    and not const.water_heater_controls_enabled(
+        {**HEATER, const.CONF_IS_WATER_HEATER: True, const.CONF_MODEL: "E60-1"}
+    ),
+)
 check("3-5 下拉文字带别名/品类/型号/在线", all(
     part in cf._device_label(HEATER) for part in ("客卫热水器", "热水器", "JSLQ27-LS5W16", "在线")
 ), cf._device_label(HEATER))
@@ -1956,6 +1970,16 @@ async def profile_tests():
     check(
         "12-3 未收录品类不硬套档案",
         profile_mod.match_profile(unknown_entry, profiles) is None,
+    )
+    hood465_map = next(
+        (item for item in profiles if item.id == "range_hood_465"), None
+    )
+    check(
+        "12-3c value_map 按「数字 -> 文案」解析，不再把文案当数字",
+        hood465_map is not None
+        and hood465_map.field_by_key("power").value_map
+        == {0: "关", 1: "开", 2: "待机"},
+        hood465_map and hood465_map.field_by_key("power").value_map,
     )
     check(
         "12-3b 未上报系列的锅炉不再被单字母系列误命中",
