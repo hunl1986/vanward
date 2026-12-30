@@ -53,19 +53,6 @@ CONF_DEVICES: Final = "devices"
 # 设备是否热水器（非热水器只做云端状态展示）
 CONF_IS_WATER_HEATER: Final = "is_water_heater"
 
-# 只在真机逐项验证过控制的热水器型号才创建 climate / 模式 / 开关 / 按钮。
-# 其它热水器（含电热水器、不同批次的燃气机）只保留传感器，避免把
-# 同一套读写数组套到未验证的硬件上。
-WATER_HEATER_WRITE_MODELS: Final = ("JSLQ27-LS5W16",)
-
-
-def water_heater_controls_enabled(entry_data: dict) -> bool:
-    """该热水器条目是否允许创建写实体 / MQTT 命令主题."""
-    if not bool(entry_data.get(CONF_IS_WATER_HEATER, True)):
-        return False
-    model = str(entry_data.get(CONF_MODEL) or "").strip().upper()
-    return model in WATER_HEATER_WRITE_MODELS
-
 # ---------------------------------------------------------------- 控制通道
 # 第 2 屏底部选择：云端（万和云 ws）或本地（局域网 UDP 7799）
 CONF_CONTROL_MODE: Final = "control_mode"

@@ -1263,20 +1263,6 @@ class VanwardWSClient:
             return False
         return await self._async_write(_WRITE_TEMP, temperature)
 
-    async def async_set_cruise_mode(self, mode: int) -> bool:
-        """设置零冷水低 4 位模式：0 关闭 / 1 全天候 / 2 点动 / 3~4 预约."""
-        if self._write_status is None:
-            _LOGGER.warning("还没收到设备状态，巡航模式指令已忽略")
-            return False
-        try:
-            mode = int(mode)
-        except (TypeError, ValueError, OverflowError):
-            _LOGGER.warning("巡航模式不是整数：%s，已忽略", mode)
-            return False
-        current = self._write_status[_WRITE_CRUISE]
-        value = (current & 0xF0) | (mode & _CLOUD_MODE_MASK)
-        return await self._async_write(_WRITE_CRUISE, value)
-
     async def async_trigger_cruise(self) -> bool:
         """打开单巡航（bit7），与 App 的 clickCruise 一致，不碰低 4 位模式."""
         return await self.async_set_single_cruise(True)
@@ -1538,6 +1524,19 @@ class VanwardWSClient:
             )
             return False
 
+        # 档案声明了 valid_values 的字段（程序 / 模式 / 延时档位等）先挡住非法值：
+        # 实体层已经校验过一次，但服务 vanward.set_status 之外的直接调用也要拦
+        valid_values = getattr(field, "valid_values", ()) or ()
+        if valid_values and value not in valid_values:
+            _LOGGER.warning(
+                "档案 %s 的字段 %s 收到非法值 %s（允许 %s），已拒绝",
+                profile.id,
+                key,
+                value,
+                list(valid_values),
+            )
+            return False
+
         # 关机必须发全 0 完整状态数组的品类（烟机实测短帧关机码不生效）
         if (
             key == "power"
@@ -1618,11 +1617,6 @@ class VanwardWSClient:
             return []
         if getattr(profile, "command", "") != "range_hood":
             _LOGGER.warning("档案 %s 不是烟机档案，整帧已拒绝", getattr(profile, "id", ""))
-            return []
-        if not getattr(profile, "verified", False):
-            _LOGGER.warning(
-                "档案 %s 尚未实机验证，烟机整帧已拒绝", getattr(profile, "id", "")
-            )
             return []
 
         # 从关机态开机：关机时设备常把模式 / 风速回读成 0，严格校验会把
@@ -1720,11 +1714,13 @@ class VanwardWSClient:
 
     async def async_set_range_hood(self, profile=None, **changes: int) -> bool:
         """下发烟机控制帧：先整帧校验，再按「开机改一位 / 关机发全 0」下发."""
-        if profile is None or not getattr(profile, "verified", False):
-            _LOGGER.warning("烟机档案未实机验证，控制指令已拒绝")
-            return False
         if not self._read_status:
             _LOGGER.warning("还没收到烟机状态，控制指令已忽略；等一次状态推送后重试")
+            return False
+        if profile is None:
+            # 档案缺失时连电源位都无从判断：以前会在这里 profile.field_by_key
+            # 抛 AttributeError，整条下发链断在半路
+            _LOGGER.warning("烟机控制缺少设备档案，指令已忽略（请确认档案已加载）")
             return False
 
         if "power" in changes:
@@ -2029,9 +2025,8 @@ class VanwardAccountSession:
                 err,
             )
             if self._auth_fail_count >= AUTH_MAX_RETRIES:
-                # 先停连，再发通知 / 拉起 reauth：通知或 reauth 里任何异常
-                # 都不能让重连循环继续拿错误密码每 5 分钟重试一次。
-                self._stop = True
+                # 停连标记由通知函数自己先置位（先停连再发通知 / 拉起 reauth），
+                # 这里不再重复，避免通知出错时两边都漏掉
                 await self._async_notify_auth_failure(err)
             raise
         except VanwardError as err:
@@ -2084,6 +2079,9 @@ class VanwardAccountSession:
         if self._auth_notified:
             return
         self._auth_notified = True
+        # 先置停连标记：后面无论是通知还是 reauth 出错，都不能再用旧密码
+        # 继续重试（以前把停连放在调用之后，一抛异常就会接着跑错密码）。
+        self._stop = True
         mobile = mask_mobile(self._mobile) or self.key
         title = "万和账号需要重新登录"
         message = (
@@ -2113,14 +2111,12 @@ class VanwardAccountSession:
         for entry in self.hass.config_entries.async_entries(DOMAIN):
             if str(entry.data.get(CONF_MOBILE) or "") != self._mobile:
                 continue
-            starter = getattr(entry, "async_start_reauth", None)
-            if starter is None:
-                continue
             try:
-                # async_start_reauth 是同步回调，返回 None；不能再塞进
-                # async_create_task，否则 TypeError 会打断后面的停连逻辑。
-                starter(self.hass)
-            except Exception:  # noqa: BLE001
+                # async_start_reauth 是 @callback，返回 None：直接调用即可。
+                # 交给 async_create_task 会因为拿到 None 抛 TypeError，
+                # 连带把后面的停连标记一起跳过。
+                entry.async_start_reauth(self.hass)
+            except Exception:  # noqa: BLE001 - 拉起 reauth 失败不影响停连与通知
                 _LOGGER.debug("启动万和 reauth 失败", exc_info=True)
             return
 

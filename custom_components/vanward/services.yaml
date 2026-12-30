@@ -3,8 +3,9 @@ set_status:
   description: >-
     管理员专用。把状态写回万和云。只用于非热水器设备：已收录档案的品类
     （油烟机、壁挂炉、洗碗机、消毒柜、净水器）优先用档案实体控制；未收录
-    档案的型号只会显示「云端状态」传感器，可先用它的 status_0…status_39
-    属性判断含义，再传 index + value 改一项，或直接传完整 status 数组。
+    档案的型号只会显示「云端状态」传感器，可先用它的 status_0…status_N
+    属性（status_count 是数组长度）判断含义，再传 index + value 改一项，
+    或直接传完整 status 数组。
   fields:
     entry_id:
       name: 配置条目

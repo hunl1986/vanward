@@ -17,7 +17,7 @@ from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from homeassistant.helpers.dispatcher import async_dispatcher_connect
 
 from . import entity_unique_id, iter_entry_devices
-from .const import CONTROL_MODE_LOCAL, water_heater_controls_enabled
+from .const import CONTROL_MODE_LOCAL
 from .mqtt_client import (
     signal_command_received,
     signal_connection_update,
@@ -36,10 +36,6 @@ async def async_setup_entry(
     entities = []
     for device_key, data in iter_entry_devices(hass, entry):
         if not data.get("is_water_heater", True):
-            continue
-        if not water_heater_controls_enabled(data.get("entry_data") or {}):
-            # 未验证的热水器只保留 sensor；不创建 climate，避免开关 / 调温 /
-            # 模式命令落到没有实测过的硬件上。
             continue
         entities.append(
             VanwardWaterHeaterClimate(
@@ -161,20 +157,12 @@ class VanwardWaterHeaterClimate(ClimateEntity):
         """Return target temperature."""
         return self._target_temp
 
-    def set_hvac_mode(self, hvac_mode: HVACMode) -> None:
+    async def async_set_hvac_mode(self, hvac_mode: HVACMode) -> None:
         """Set new target hvac mode."""
         self._apply_hvac_mode(hvac_mode)
 
-    async def async_set_hvac_mode(self, hvac_mode: HVACMode) -> None:
-        """Set new target hvac mode (新版 HA 调用入口)."""
-        self._apply_hvac_mode(hvac_mode)
-
-    def set_temperature(self, **kwargs: Any) -> None:
-        """Set new target temperature."""
-        self._apply_temperature(kwargs.get(ATTR_TEMPERATURE))
-
     async def async_set_temperature(self, **kwargs: Any) -> None:
-        """Set new target temperature (新版 HA 调用入口)."""
+        """Set new target temperature."""
         self._apply_temperature(kwargs.get(ATTR_TEMPERATURE))
 
     def _apply_hvac_mode(self, hvac_mode: HVACMode) -> None:

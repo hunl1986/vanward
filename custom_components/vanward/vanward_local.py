@@ -801,11 +801,3 @@ class VanwardLocalClient:
         return await self.async_write(
             {SHORT_FLAGS: value}, ensure_power_on=on
         )
-
-    async def async_trigger_single_cruise(self) -> bool:
-        """触发单巡航（置 bit0）."""
-        return await self.async_set_flag(FLAG_SINGLE_CRUISE, True)
-
-    async def async_query(self) -> bool:
-        """主动查询一次状态（0x00）."""
-        return self._send_frame(FRAME_QUERY, {"fId": self.fid, "Status": []})

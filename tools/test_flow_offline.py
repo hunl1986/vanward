@@ -12,7 +12,6 @@
 9. 信号按条目隔离、实体可用性、MQTT 主题按设备区分。
 """
 import asyncio
-import dataclasses
 import importlib.util
 import json
 import sys
@@ -381,21 +380,7 @@ LEGACY = {
 check("3-1 热水器识别", cf.is_water_heater(HEATER))
 check("3-2 油烟机识别", cf.device_kind(HOOD) == "抽油烟机", cf.device_kind(HOOD))
 check("3-3 油烟机不是热水器", not cf.is_water_heater(HOOD))
-check("3-4 类型为空不再兜底成热水器", not cf.is_water_heater(LEGACY) and cf.device_kind(LEGACY) == "未知设备", cf.device_kind(LEGACY))
-check(
-    "3-7 只有实测型号 JSLQ27-LS5W16 开放热水器控制",
-    const.water_heater_controls_enabled({**HEATER, const.CONF_IS_WATER_HEATER: True})
-    and not const.water_heater_controls_enabled(
-        {**HEATER, const.CONF_MODEL: "JSQ30-16", const.CONF_IS_WATER_HEATER: True}
-    ),
-)
-check(
-    "3-8 电热水器仍算热水器但只读",
-    cf.is_water_heater({**HEATER, const.CONF_DEVICE_TYPE: "电热水器", const.CONF_MODEL: "E60-1"})
-    and not const.water_heater_controls_enabled(
-        {**HEATER, const.CONF_IS_WATER_HEATER: True, const.CONF_MODEL: "E60-1"}
-    ),
-)
+check("3-4 类型为空按热水器兜底", cf.is_water_heater(LEGACY), cf.device_kind(LEGACY))
 check("3-5 下拉文字带别名/品类/型号/在线", all(
     part in cf._device_label(HEATER) for part in ("客卫热水器", "热水器", "JSLQ27-LS5W16", "在线")
 ), cf._device_label(HEATER))
@@ -477,16 +462,6 @@ async def flow_tests():
     )
 
     flow = new_flow()
-    flow._reauth_mobile = "13800000000"
-    res = await flow.async_step_reauth_confirm()
-    reauth_marker = list(res["schema"].schema)[0]
-    check(
-        "4-1c reauth 密码框也掩码",
-        res["schema"].schema[reauth_marker] == ("text_selector", {"type": "password"}),
-        res["schema"].schema[reauth_marker],
-    )
-
-    flow = new_flow()
     res = await flow.async_step_user({const.CONF_MOBILE: "13800000000", PWD: "wrong"})
     check("4-2 密码错误 -> invalid_auth", res["errors"].get("base") == "invalid_auth", res["errors"])
 
@@ -495,7 +470,7 @@ async def flow_tests():
     res = await flow.async_step_user({const.CONF_MOBILE: "13800000000", PWD: "pwd"})
     check("4-3 登录后进入 device 屏", res["step_id"] == "device", res["step_id"])
     check("4-4 占位符：设备总数 3", res["placeholders"].get("count") == "3", res["placeholders"])
-    check("4-5 占位符：热水器 1 台（未知类型不再算热水器）", res["placeholders"].get("heaters") == "1", res["placeholders"])
+    check("4-5 占位符：热水器 2 台", res["placeholders"].get("heaters") == "2", res["placeholders"])
     schema_dict = res["schema"].schema
     markers = list(schema_dict)
     device_marker = markers[0]
@@ -1947,9 +1922,6 @@ async def profile_tests():
     dishwasher_unknown = profile_mod.match_profile(dishwasher_unknown_entry, profiles)
     purifier = profile_mod.match_profile(purifier_entry, profiles)
     purifier_unknown = profile_mod.match_profile(purifier_unknown_entry, profiles)
-    # 用一份临时的 verified 副本测 build_write 的纯机械逻辑；
-    # 真实档案在 1.4.3 中必须是只读的。
-    boiler_rw = dataclasses.replace(boiler, verified=True) if boiler else None
     check(
         "12-2 按品类 / 系列匹配档案",
         boiler is not None and boiler.id == "boiler_252"
@@ -1971,16 +1943,6 @@ async def profile_tests():
         "12-3 未收录品类不硬套档案",
         profile_mod.match_profile(unknown_entry, profiles) is None,
     )
-    hood465_map = next(
-        (item for item in profiles if item.id == "range_hood_465"), None
-    )
-    check(
-        "12-3c value_map 按「数字 -> 文案」解析，不再把文案当数字",
-        hood465_map is not None
-        and hood465_map.field_by_key("power").value_map
-        == {0: "关", 1: "开", 2: "待机"},
-        hood465_map and hood465_map.field_by_key("power").value_map,
-    )
     check(
         "12-3b 未上报系列的锅炉不再被单字母系列误命中",
         profile_mod.match_profile(
@@ -1998,31 +1960,20 @@ async def profile_tests():
     read[26], read[35], read[36] = 1, 1, 38
     write = boiler.build_write(read)
     check(
-        "12-4 未实机验证的壁挂炉只读，build_write 拒绝整帧",
-        write == [],
+        "12-4 壁挂炉写数组按 write_map 重排",
+        write == [1, 40, 55, 0, 3, 1, 1, 0, 0, 0, 0, 0, 0, 1, 38],
         write,
     )
     check(
-        "12-4b 验证副本仍按 write_map 重排（仅测机械逻辑）",
-        boiler_rw.build_write(read) == [1, 40, 55, 0, 3, 1, 1, 0, 0, 0, 0, 0, 0, 1, 38],
-        boiler_rw.build_write(read),
-    )
-    check(
-        "12-4c 未验证档案只暴露 sensor，不建 switch / number / select",
-        boiler.fields_for("switch") == [] and boiler.fields_for("number") == []
-        and boiler.fields_for("select") == [] and bool(boiler.fields_for("sensor")),
-        [item.platform for item in boiler.fields],
-    )
-    check(
-        "12-5 未验证洗碗机只读，build_write 拒绝",
-        dishwasher.build_write([0, 1, 3, 0, 0, 0, 0, 0, 2, 0, 0, 0, 1]) == [],
+        "12-5 洗碗机写数组 7 项",
+        dishwasher.build_write([0, 1, 3, 0, 0, 0, 0, 0, 2, 0, 0, 0, 1]) == [1, 3, 0, 0, 2, 0, 1],
         dishwasher.build_write([0, 1, 3, 0, 0, 0, 0, 0, 2, 0, 0, 0, 1]),
     )
     check(
-        "12-6 未验证净水器不生成冲洗按钮",
+        "12-6 净水器冲洗是按钮写 1",
         purifier.field_by_key("flush").platform == "button"
-        and purifier.fields_for("button") == [],
-        purifier.fields_for("button"),
+        and purifier.field_by_key("flush").write == 1,
+        purifier.field_by_key("flush"),
     )
 
     # 档案下发：HTTP 优先，写数组只改目标位
@@ -2039,7 +1990,7 @@ async def profile_tests():
         return True
 
     client.async_send_status_http = fake_http
-    ok = await client.async_write_profile(boiler_rw, boiler_rw.field_by_key("bath_set_temp"), 45)
+    ok = await client.async_write_profile(boiler, boiler.field_by_key("bath_set_temp"), 45)
     check(
         "12-7 档案下发走 HTTP 且只改目标位",
         ok and len(sent) == 1 and len(sent[0]) == 15
@@ -2065,7 +2016,7 @@ async def profile_tests():
 
     client2.async_send_status_http = fail_http
     client2._async_send_update = fake_ws
-    ok2 = await client2.async_write_profile(boiler_rw, boiler_rw.field_by_key("heat_set_temp"), 60)
+    ok2 = await client2.async_write_profile(boiler, boiler.field_by_key("heat_set_temp"), 60)
     check(
         "12-8 HTTP 失败回退 websocket 且不改缓存",
         ok2 and sent2 and sent2[0][1] is False and sent2[0][2] is False
@@ -2075,7 +2026,7 @@ async def profile_tests():
     check(
         "12-9 越界写下标被拒绝",
         await client2.async_write_profile(
-            boiler_rw,
+            boiler,
             types.SimpleNamespace(key="bad", write=99, read=1, valid_values=()),
             1,
         )
@@ -2084,8 +2035,8 @@ async def profile_tests():
     # 1.4.2：回读缺项时拒绝整帧，不能把缺失位补 0 下发
     check(
         "12-9a 回读缺项拒绝整帧（不补 0）",
-        boiler_rw.build_write([0, 1, 2]) == [],
-        boiler_rw.build_write([0, 1, 2]),
+        boiler.build_write([0, 1, 2]) == [],
+        boiler.build_write([0, 1, 2]),
     )
 
     # 实体：电源 / 下拉 / 数值 / 传感器
@@ -2095,7 +2046,7 @@ async def profile_tests():
         "device_info": {},
     }
     power = profile_entities.ProfileSwitch(
-        types.SimpleNamespace(), data, "e1", boiler_rw, boiler_rw.field_by_key("power")
+        types.SimpleNamespace(), data, "e1", boiler, boiler.field_by_key("power")
     )
     power.async_write_ha_state = lambda: None  # 桩里没有 HA Entity 基类
     power._handle_state_update({"raw": list(read)})
@@ -2106,19 +2057,19 @@ async def profile_tests():
         power._attr_unique_id,
     )
     mode = profile_entities.ProfileSelect(
-        types.SimpleNamespace(), data, "e1", boiler_rw, boiler_rw.field_by_key("heat_mode")
+        types.SimpleNamespace(), data, "e1", boiler, boiler.field_by_key("heat_mode")
     )
     mode.async_write_ha_state = lambda: None
     mode._handle_state_update({"raw": list(read)})
     check("12-12 档案下拉回读成文案", mode.current_option == "自动", mode.current_option)
     temp = profile_entities.ProfileNumber(
-        types.SimpleNamespace(), data, "e1", boiler_rw, boiler_rw.field_by_key("bath_set_temp")
+        types.SimpleNamespace(), data, "e1", boiler, boiler.field_by_key("bath_set_temp")
     )
     temp.async_write_ha_state = lambda: None
     temp._handle_state_update({"raw": list(read)})
     check("12-13 档案数值回读", temp.native_value == 40, temp.native_value)
     gas = profile_entities.ProfileSensor(
-        types.SimpleNamespace(), data, "e1", boiler_rw, boiler_rw.field_by_key("real_time_gas")
+        types.SimpleNamespace(), data, "e1", boiler, boiler.field_by_key("real_time_gas")
     )
     gas.async_write_ha_state = lambda: None
     gas._handle_state_update({"raw": list(read)})
@@ -2148,11 +2099,9 @@ async def profile_tests():
         profiles,
     )
     check(
-        "12-16 烟机 492 按精确型号命中 / 465 只读档案",
+        "12-16 烟机按系列命中 492 / 默认 465 档案",
         hood is not None and hood.id == "range_hood_492"
-        and hood465 is not None and hood465.id == "range_hood_465"
-        and hood465.fields_for("switch") == []
-        and hood465.fields_for("select") == [],
+        and hood465 is not None and hood465.id == "range_hood_465",
         (hood and hood.id, hood465 and hood465.id),
     )
     hood_read = [0] * 19
@@ -2178,12 +2127,7 @@ async def profile_tests():
     check("12-19 模式非法时拒绝整帧", hood_client.range_hood_command(hood) == [])
     hood_read[5], hood_read[8] = 0, 100
     hood_client._read_status = list(hood_read)
-    check(
-        "12-20 默认 465 档案只读，拒绝组帧且不使用默认风速",
-        hood465.verified is False
-        and hood_client.range_hood_command(hood465) == [],
-        hood_client.range_hood_command(hood465),
-    )
+    check("12-20 默认档案照明值为 100", hood_client.range_hood_command(hood465)[6] == 100)
 
     # 关机发全 0 完整数组
     hood_read[8] = 0
@@ -2200,6 +2144,40 @@ async def profile_tests():
         "12-21 烟机关机发全 0 数组",
         ok_off and sent_frames and set(sent_frames[-1]) == {0} and len(sent_frames[-1]) == 19,
         sent_frames,
+    )
+
+    # 1.5.0：value_map 写成 "0": "待机"，键是原始值、值是文案。
+    # 以前读反了（文案当键）会让所有条目挤在 0 上，只留最后一条。
+    work_state = dishwasher.field_by_key("work_state")
+    check(
+        "12-22 档案 value_map 按原始值映射文案",
+        work_state.value_map == {0: "待机", 1: "运行", 2: "完成"},
+        work_state.value_map,
+    )
+    state_sensor = profile_entities.ProfileSensor(
+        types.SimpleNamespace(), data, "e1", dishwasher, work_state
+    )
+    state_sensor.async_write_ha_state = lambda: None
+    dw_read = [0, 1, 3, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0]
+    state_sensor._handle_state_update({"raw": list(dw_read)})
+    check(
+        "12-23 洗碗机工作状态回读成文案",
+        state_sensor.native_value == "运行",
+        state_sensor.native_value,
+    )
+    dw_read[6] = 0
+    state_sensor._handle_state_update({"raw": list(dw_read)})
+    check(
+        "12-24 待机不再被最后一条文案覆盖",
+        state_sensor.native_value == "待机",
+        state_sensor.native_value,
+    )
+    dw_read[6] = 9
+    state_sensor._handle_state_update({"raw": list(dw_read)})
+    check(
+        "12-25 未定义的回读值显示 未知(原值)",
+        state_sensor.native_value == "未知(9)",
+        state_sensor.native_value,
     )
 
 
@@ -2485,8 +2463,8 @@ async def shared_setup_tests():
                     const.CONF_DEVICE_ID: device_id,
                     const.CONF_ALIAS: alias,
                     const.CONF_DEVICE_TYPE: "吸油烟机",
-                    const.CONF_MODEL: "CXW-310-L13Q",
-                    const.CONF_SERIES: "310",
+                    const.CONF_MODEL: "CXW-1",
+                    const.CONF_SERIES: "J5",
                     const.CONF_IS_WATER_HEATER: False,
                     const.CONF_CONTROL_MODE: const.CONTROL_MODE_CLOUD,
                     const.CONF_POWER_INDEX: 1,
@@ -2560,13 +2538,10 @@ async def setup_smoke_tests():
         info2.get("profile"),
     )
     check(
-        "13-6 未验证的壁挂炉档案只建只读 sensor，不建写实体",
-        info2.get("profile") is not None
-        and info2["profile"].fields_for("switch") == []
-        and info2["profile"].fields_for("number") == []
-        and info2["profile"].fields_for("select") == []
-        and bool(info2["profile"].fields_for("sensor")),
-        [item.platform for item in getattr(info2.get("profile"), "fields", [])],
+        "13-6 档案条目仍然保留云端状态 / 电源等平台",
+        "switch" in (hass.config_entries.platform_calls[-1])
+        and "number" in (hass.config_entries.platform_calls[-1]),
+        hass.config_entries.platform_calls[-1],
     )
 
     # 1.4.1 账号条目：两台设备共用一条条目，平台只 forward 一次
@@ -2727,8 +2702,10 @@ async def account_entry_tests():
         info.get("name") == f"{HEATER[const.CONF_ALIAS]}（{HEATER[const.CONF_MODEL]}）",
         info.get("name"),
     )
+    # 1.5.0：只登记 (vanward, device_id)，不再借 MQTT 集成的命名空间，
+    # 否则本设备的实体被并进 MQTT 自己管理的那张设备卡
     check(
-        "15-9 设备标识只占 vanward 域，不抢 MQTT 命名空间",
+        "15-9 设备标识只登记本集命名空间",
         info.get("identifiers") == {(const.DOMAIN, HEATER[const.CONF_DEVICE_ID])},
         info.get("identifiers"),
     )
@@ -2755,14 +2732,12 @@ async def auth_guard_tests():
     check("16-2 非空登录帧正常登录", sess._login_ok is True, sess._login_ok)
 
     notified = []
-    notification_states = []
 
     async def fake_refresh():
         raise ws.VanwardAuthError("密码错误")
 
     async def fake_notify(err):
         notified.append(str(err))
-        notification_states.append(sess2._stop)
 
     sess2 = ws.VanwardAccountSession(
         GuardHass(), "13900000000", {const.CONF_MOBILE: "13900000000"}
@@ -2779,32 +2754,59 @@ async def auth_guard_tests():
         sess2._stop is True and len(notified) == 1 and sess2._auth_fail_count == 3,
         (sess2._stop, notified, sess2._auth_fail_count),
     )
-    check(
-        "16-3b 发通知前已经置 _stop，通知抛错也不会继续重连",
-        notification_states == [True],
-        notification_states,
-    )
+
+    # 1.5.0：entry.async_start_reauth(hass) 是回调、返回 None，
+    # 塞进 async_create_task 会抛 TypeError 并把停连标记一起跳过
+    reauth_calls: list = []
+    task_calls: list = []
 
     class ReauthEntry:
-        def __init__(self):
-            self.data = {const.CONF_MOBILE: "13700000000"}
-            self.called = []
+        data = {const.CONF_MOBILE: "13700000000"}
 
         def async_start_reauth(self, hass):
-            self.called.append(hass)
+            reauth_calls.append((hass, self))
+
+    reauth_entry = ReauthEntry()
+
+    class ReauthHass:
+        def __init__(self):
+            self.data = {}
+            self.config_entries = types.SimpleNamespace(
+                async_entries=lambda domain: [reauth_entry]
+            )
+
+        def async_create_task(self, coro):
+            task_calls.append(coro)
+            coro.close()
             return None
 
-    entry = ReauthEntry()
-    hass3 = GuardHass()
-    hass3.config_entries = types.SimpleNamespace(async_entries=lambda domain: [entry])
+    reauth_hass = ReauthHass()
     sess3 = ws.VanwardAccountSession(
-        hass3, "13700000000", {const.CONF_MOBILE: "13700000000"}
+        reauth_hass, "13700000000", {const.CONF_MOBILE: "13700000000"}
     )
-    await sess3._async_notify_auth_failure(Exception("密码错误"))
+    sess3._stop = False
+    sess3._auth_fail_count = ws.AUTH_MAX_RETRIES
+    await sess3._async_notify_auth_failure(ws.VanwardAuthError("密码错误"))
     check(
-        "16-4 reauth 直接调用同步回调，不塞进 async_create_task",
-        entry.called == [hass3],
-        entry.called,
+        "16-4 拉起 reauth 直接回调、不塞任务",
+        reauth_calls == [(reauth_hass, reauth_entry)] and not task_calls,
+        (reauth_calls, task_calls),
+    )
+    check("16-5 发通知前已置停连标记", sess3._stop is True, sess3._stop)
+
+    # 1.5.0：重新认证页的密码框要和添加向导一样掩码，不能明文
+    flow = cf.ConfigFlow()
+    flow.hass = reauth_hass
+    flow._reauth_mobile = "13700000000"
+    form = await flow.async_step_reauth_confirm()
+    pairs = list(form["schema"].schema.items())
+    check(
+        "16-6 重新认证密码框用密码选择器",
+        form["step_id"] == "reauth_confirm"
+        and len(pairs) == 1
+        and pairs[0][0].key == PWD
+        and pairs[0][1] == ("text_selector", {"type": "password"}),
+        (form["step_id"], pairs),
     )
 
 
@@ -2854,6 +2856,112 @@ async def admin_service_tests():
     )
 
 
+# ================================================================ 18. 全量审计修复
+async def audit_fix_tests():
+    """1.5.0 审计：烟机缺档案、档案非法值、重新认证统一走 _schedule_reload."""
+    profiles = profile_mod.load_profiles()
+    dishwasher = profile_mod.match_profile(
+        {const.CONF_DEVICE_TYPE: "洗碗机", const.CONF_SERIES: "BF05"}, profiles
+    )
+
+    # 18-1：烟机控制默认 profile=None，以前会在 field_by_key 抛 AttributeError
+    hood_client = ws.VanwardWSClient(
+        types.SimpleNamespace(), {const.CONF_DEVICE_ID: "hood1"}, entry_id="h1"
+    )
+    hood_client._read_status = [2, 0, 0, 0, 0, 2, 0, 0, 0, 0]
+    try:
+        off = await hood_client.async_set_range_hood(None, power=0)
+        on = await hood_client.async_set_range_hood(None, power=1)
+        speed = await hood_client.async_set_range_hood(None, speed=2)
+        error = ""
+    except AttributeError as err:  # noqa: BLE001 - 回归点：以前就是这里炸
+        off = on = speed = None
+        error = str(err)
+    check(
+        "18-1 烟机缺档案时拒绝下发且不再抛 AttributeError",
+        error == "" and off is False and on is False and speed is False,
+        (error, off, on, speed),
+    )
+
+    # 18-2：档案整包下发前要校验 valid_values，非法值不能写到设备
+    write_client = ws.VanwardWSClient(
+        types.SimpleNamespace(), {const.CONF_DEVICE_ID: "d1"}, entry_id="d1"
+    )
+    write_client._read_status = [0, 1, 3, 0, 0, 0, 0, 0, 2, 0, 0, 0, 1]
+    sent = []
+
+    async def fake_http(status):
+        sent.append(list(status))
+        return True
+
+    write_client.async_send_status_http = fake_http
+    delay_field = types.SimpleNamespace(
+        key="delay_hours",
+        write=4,
+        read=8,
+        valid_values=(0, 1, 2, 3, 4),
+        off_value=0,
+    )
+    bad = await write_client.async_write_profile(dishwasher, delay_field, 9)
+    good = await write_client.async_write_profile(dishwasher, delay_field, 2)
+    check(
+        "18-2 档案 valid_values 非法值拒绝、合法值照常下发",
+        bad is False and good is True and len(sent) == 1 and sent[0][4] == 2,
+        (bad, good, sent),
+    )
+
+    # 18-3：重新认证成功后统一走 _schedule_reload，不再裸塞 async_reload 任务
+    class ReauthEntryData:
+        entry_id = "e-reauth"
+        title = "万和智能（13700000000）"
+        data = {const.CONF_MOBILE: "13700000000"}
+
+    entry_obj = ReauthEntryData()
+    reloaded, updated = [], []
+
+    class ReauthReloadHass:
+        def __init__(self):
+            self.data = {}
+            self.config_entries = types.SimpleNamespace(
+                async_entries=lambda domain: [entry_obj],
+                async_update_entry=lambda entry, **kwargs: updated.append(
+                    (entry, kwargs)
+                ),
+            )
+
+        def async_create_task(self, coro):
+            coro.close()
+            return None
+
+    async def fake_login(hass, mobile, password):
+        return {
+            const.CONF_UUID: "uuid-new",
+            const.CONF_TOKEN: "token-new",
+            const.CONF_WS_DOMAIN: "domain-new",
+        }
+
+    original_login = cf.async_login
+    original_schedule = cf._schedule_reload
+    cf.async_login = fake_login
+    cf._schedule_reload = lambda hass, entry_id: reloaded.append(entry_id)
+    try:
+        flow = cf.ConfigFlow()
+        flow.hass = ReauthReloadHass()
+        flow._reauth_mobile = "13700000000"
+        result = await flow.async_step_reauth_confirm({PWD: "pw"})
+    finally:
+        cf.async_login = original_login
+        cf._schedule_reload = original_schedule
+    check(
+        "18-3 重新认证成功后走 _schedule_reload 重载条目",
+        result.get("type") == "abort"
+        and result.get("reason") == "reauth_successful"
+        and reloaded == ["e-reauth"]
+        and len(updated) == 1,
+        (result, reloaded, updated),
+    )
+
+
 # ================================================================ 汇总
 async def main():
     await flow_tests()
@@ -2870,6 +2978,7 @@ async def main():
     await setup_smoke_tests()
     await account_entry_tests()
     await admin_service_tests()
+    await audit_fix_tests()
 
 
 asyncio.run(main())

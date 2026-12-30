@@ -26,7 +26,6 @@ from __future__ import annotations
 import ipaddress
 import json
 import logging
-import re
 from functools import partial
 from typing import Any
 
@@ -74,22 +73,11 @@ from .const import (
     TOPIC_SWITCH_42,
     TOPIC_TEMP_CMD,
     UDP_PORT,
-    mask_mobile,
     mqtt_tail,
     mqtt_topics,
-    water_heater_controls_enabled,
 )
 
 _LOGGER = logging.getLogger(__name__)
-
-
-def _mask_title(title: str) -> str:
-    """日志用：条目标题里的手机号打码，避免完整账号落到日志."""
-    return re.sub(
-        r"(?<!\d)1[3-9]\d{9}(?!\d)",
-        lambda match: mask_mobile(match.group(0)),
-        str(title or ""),
-    )
 
 
 def _is_lan_ip(value: str) -> bool:
@@ -245,8 +233,9 @@ def build_device_info(entry_data: dict[str, Any]) -> dict[str, Any]:
     device_type = str(entry_data.get(CONF_DEVICE_TYPE) or "").strip()
     model = str(entry_data.get(CONF_MODEL) or "").strip()
     info: dict[str, Any] = {
-        # 只占用本集成的 domain。MQTT 自动发现的设备由 MQTT 集成单独管理，
-        # 不能把 ("mqtt", device_id) 塞进来抢它的设备命名空间。
+        # 设备标识只登记本集的 (DOMAIN, device_id)。("mqtt", ...) 是 MQTT
+        # 集成的命名空间，借用它会把本设备的实体并进 MQTT 自己管理的设备卡；
+        # MQTT 自动发现生成的那张设备卡片保持独立。
         "identifiers": {(DOMAIN, device_id)},
         "name": device_display_name(entry_data),
         "manufacturer": "Vanward 万和",
@@ -451,7 +440,6 @@ async def _async_setup_device_entry(hass: HomeAssistant, entry) -> bool:
     hass.data.setdefault(DOMAIN, {})
 
     is_water_heater = bool(entry.data.get(CONF_IS_WATER_HEATER, True))
-    water_heater_control = water_heater_controls_enabled(entry.data)
     control_mode = str(entry.data.get(CONF_CONTROL_MODE) or CONTROL_MODE_CLOUD)
     if not is_water_heater:
         control_mode = CONTROL_MODE_CLOUD
@@ -484,10 +472,8 @@ async def _async_setup_device_entry(hass: HomeAssistant, entry) -> bool:
                 profile.write_length,
             )
 
-    # 本设备专用的 MQTT 主题（带设备号尾号，多台热水器互不覆盖）。
-    # 只有已实机验证的热水器才开放命令主题；只读热水器连状态发布也不启用，
-    # 避免 MQTT 自动发现里还留着能写设备的开关 / 温度主题。
-    entry_topics = mqtt_topics(entry.data) if water_heater_control else {}
+    # 本设备专用的 MQTT 主题（带设备号尾号，多台热水器互不覆盖）
+    entry_topics = mqtt_topics(entry.data) if is_water_heater else {}
 
     # 先把运行时字典挂到 hass.data：MQTT / UDP / ws 任何一个启动到一半失败，
     # 外层 _async_release_entry_resources 都能按这个 key 找到并回收已启动的资源。
@@ -503,7 +489,7 @@ async def _async_setup_device_entry(hass: HomeAssistant, entry) -> bool:
     # MQTT 服务器（第 4 屏填写过才启用）
     mqtt_client = None
     mqtt_host = str(entry.data.get(CONF_HOST) or "").strip()
-    if water_heater_control and mqtt_host:
+    if is_water_heater and mqtt_host:
         try:
             mqtt_port = int(entry.data.get(CONF_PORT) or 1883)
         except (TypeError, ValueError):
@@ -531,7 +517,7 @@ async def _async_setup_device_entry(hass: HomeAssistant, entry) -> bool:
                 pass
             mqtt_client = None
         runtime["mqtt_client"] = mqtt_client
-        if mqtt_client is not None and water_heater_control:
+        if mqtt_client is not None and is_water_heater:
             try:
                 await hass.async_add_executor_job(
                     _send_discovery_configs, mqtt_client, entry.data
@@ -615,7 +601,7 @@ async def _async_setup_device_entry(hass: HomeAssistant, entry) -> bool:
 
     # MQTT 状态发布统一挂在本条目的状态信号上：本地 UDP 与云端 ws 都能发，
     # 不会出现「云端控制时 MQTT 永远没有状态」的问题。
-    if mqtt_client is not None and water_heater_control:
+    if mqtt_client is not None and is_water_heater:
         entry.async_on_unload(
             async_dispatcher_connect(
                 hass,
@@ -634,7 +620,6 @@ async def _async_setup_device_entry(hass: HomeAssistant, entry) -> bool:
         "entry_data": dict(entry.data),
         "mqtt_topics": entry_topics,
         "is_water_heater": is_water_heater,
-        "water_heater_control": water_heater_control,
         "control_mode": control_mode,
         "profile": profile,
         "account_entry_id": getattr(entry, "account_entry_id", entry.entry_id),
@@ -642,7 +627,7 @@ async def _async_setup_device_entry(hass: HomeAssistant, entry) -> bool:
 
     _LOGGER.info(
         "万和设备已启动：%s（%s）｜%s｜%s",
-        entry.data.get(CONF_ALIAS) or entry.data.get(CONF_DEVICE_ID) or _mask_title(entry.title),
+        entry.data.get(CONF_ALIAS) or entry.data.get(CONF_DEVICE_ID) or entry.title,
         entry.data.get(CONF_DEVICE_ID) or "无设备号",
         "本地控制（UDP 7799）" if control_mode == CONTROL_MODE_LOCAL else "云端控制",
         "热水器"
@@ -666,7 +651,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         # （同账号其他正常设备）一起 setup 失败。
         _LOGGER.warning(
             "账号条目 %s 里有 %s 台设备缺少 device_id，已跳过",
-            _mask_title(entry.title),
+            entry.title,
             len(invalid),
         )
         devices = [item for item in devices if item.get(CONF_DEVICE_ID)]
@@ -677,13 +662,13 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     for item in devices:
         device_id = str(item.get(CONF_DEVICE_ID) or "")
         if device_id in seen_ids:
-            _LOGGER.warning("账号条目 %s 里设备 %s 重复，已跳过重复项", _mask_title(entry.title), device_id)
+            _LOGGER.warning("账号条目 %s 里设备 %s 重复，已跳过重复项", entry.title, device_id)
             continue
         seen_ids.add(device_id)
         deduped.append(item)
     devices = deduped
     if not devices:
-        _LOGGER.error("配置条目里没有设备，无法启动：%s", _mask_title(entry.title))
+        _LOGGER.error("配置条目里没有设备，无法启动：%s", entry.title)
         return False
 
     account = account_data(entry.data)
@@ -743,7 +728,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
 
     _LOGGER.info(
         "万和账号条目已启动：%s｜%s 台设备",
-        _mask_title(entry.title),
+        entry.title,
         len(device_keys),
     )
     return True
@@ -837,7 +822,7 @@ async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     else:
         # 平台没卸干净时保留连接，避免实体还挂着一半但 ws 已被关掉；
         # HA 会把这次卸载判为失败，不会把条目从已加载列表里移除。
-        _LOGGER.warning("万和条目平台卸载失败，本次保留云端 / 本地 / MQTT 资源：%s", _mask_title(entry.title))
+        _LOGGER.warning("万和条目平台卸载失败，本次保留云端 / 本地 / MQTT 资源：%s", entry.title)
 
     return unload_ok
 

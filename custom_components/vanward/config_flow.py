@@ -162,10 +162,9 @@ def device_kind(device: dict[str, Any]) -> str:
     for keywords, kind in _KIND_RULES:
         if any(keyword in text for keyword in keywords):
             return kind
-    # 类型为空且别名 / 型号也看不出品类：不能猜成热水器，否则未知设备
-    # 会拿到 climate 和全套热水器控制。交给调用方按只读设备处理。
+    # 类型为空且看不出别的品类：按热水器处理（老固件常见）
     if not str(device.get(CONF_DEVICE_TYPE) or "").strip():
-        return "未知设备"
+        return "热水器"
     return str(device.get(CONF_DEVICE_TYPE) or "").strip() or "其他设备"
 
 
@@ -181,15 +180,6 @@ def _device_label(device: dict[str, Any]) -> str:
     online = "在线" if device.get("online") else "离线"
     tail = str(device.get(CONF_DEVICE_ID) or "")[-6:]
     return f"{alias}｜{device_kind(device)}｜{model}｜{online}｜…{tail}"
-
-
-def _mask_log_text(text: str) -> str:
-    """日志用：把文本里的 11 位手机号统一打码，避免标题泄露完整账号."""
-    return re.sub(
-        r"(?<!\d)1[3-9]\d{9}(?!\d)",
-        lambda match: mask_mobile(match.group(0)),
-        str(text or ""),
-    )
 
 
 def _user_schema(mobile: str = "") -> vol.Schema:
@@ -581,12 +571,13 @@ class ConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                                 ),
                             },
                         )
-                        self.hass.async_create_task(
-                            self.hass.config_entries.async_reload(entry.entry_id)
-                        )
+                        # 统一走 _schedule_reload：条目可能在 SETUP_RETRY / 未加载，
+                        # 直接 async_create_task(async_reload) 会抛成未捕获的 task 异常
+                        _schedule_reload(self.hass, entry.entry_id)
                     return self.async_abort(reason="reauth_successful")
         return self.async_show_form(
             step_id="reauth_confirm",
+            # 与添加向导 _user_schema() 一致：密码框掩码显示，不明文露在屏幕上
             data_schema=vol.Schema(
                 {
                     vol.Required(CONF_PASSWORD): TextSelector(
@@ -1148,7 +1139,7 @@ class ConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
             _schedule_reload(self.hass, entry.entry_id)
             _LOGGER.info(
                 "设备已追加到账号条目 %s：%s｜%s",
-                _mask_log_text(entry.title),
+                entry.title,
                 label,
                 "本地控制" if mode == CONTROL_MODE_LOCAL else "云端控制",
             )
@@ -1165,7 +1156,7 @@ class ConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
         title = f"万和智能（{self._account.get(CONF_MOBILE, '')}）"
         _LOGGER.info(
             "账号条目创建完成：%s｜%s｜%s｜%s",
-            _mask_log_text(title),
+            title,
             label,
             "本地控制" if mode == CONTROL_MODE_LOCAL else "云端控制",
             f"MQTT {mqtt_data.get(CONF_HOST)}:{mqtt_data.get(CONF_PORT)}"
@@ -1310,7 +1301,7 @@ class VanwardOptionsFlow(config_entries.OptionsFlow):
                 "heaters_only": "" if is_wh else "\n这台设备不是热水器，只能使用云端控制。",
                 "power_help": ""
                 if is_wh
-                else "\n\n只有已实机验证的型号才会由档案自动生成电源、风速、照明等可写实体；未验证的品类 / 型号只显示只读状态传感器，不会创建电源、风速、照明实体，也不需要再填电源下标。\n确需排障时，可先用「云端状态」属性查看 status_N，再用管理员服务 vanward.set_status 按下标下发（必须填 device_id）。",
+                else "\n\n这台设备的品类已有内置档案，电源、风速、照明等实体由档案自动生成，不需要再填电源下标。\n如果某个型号还没收录档案，只会显示「云端状态」传感器；可先用它在属性里查看 status_N，再用服务 vanward.set_status 按下标下发（管理员服务，需填 device_id）。",
             },
         )
 
@@ -1424,7 +1415,7 @@ class VanwardOptionsFlow(config_entries.OptionsFlow):
         self.hass.config_entries.async_update_entry(entry, data=data)
         _LOGGER.info(
             "控制方式已更新：%s｜%s｜%s｜IP %s",
-            _mask_log_text(entry.title),
+            entry.title,
             _entry_label(device),
             "本地控制" if mode == CONTROL_MODE_LOCAL else "云端控制",
             ip or "未填写",
@@ -1439,24 +1430,6 @@ def _entry_label(data: dict[str, Any]) -> str:
     kind = str(data.get(CONF_DEVICE_TYPE) or "").strip() or "未知类型"
     model = str(data.get(CONF_MODEL) or "").strip() or "未知型号"
     return f"{alias}｜{kind}｜{model}"
-
-
-def _safe_int(value: Any, default: int, low: int, high: int) -> int:
-    """把可能缺失 / 脏的配置值转成整数，失败时用默认值并收进区间."""
-    try:
-        number = int(value)
-    except (TypeError, ValueError, OverflowError):
-        number = default
-    return max(low, min(high, number))
-
-
-def _clamp(value: Any, low: int, high: int) -> int:
-    """把用户填的下标 / 值收进合法区间，避免脏数据下发到云端."""
-    try:
-        number = int(value)
-    except (TypeError, ValueError, OverflowError):
-        return low
-    return max(low, min(high, number))
 
 
 def _probe_note_for(guess_ip: str, found: list[dict[str, Any]]) -> str:
