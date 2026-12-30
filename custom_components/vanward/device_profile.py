@@ -233,6 +233,10 @@ class DeviceProfile:
     on_defaults: dict[str, int] = field(default_factory=dict)
     # 同分档案的优先级：数字大的优先，避免依赖文件名顺序
     priority: int = 0
+    # 是否已在真机验证过写入。未验证的档案只允许创建 sensor，
+    # 所有写实体、写数组和烟机组帧都会被拒绝，避免把 APK 里抄来的
+    # 布局直接下发给真实设备。
+    verified: bool = False
     # 用户覆盖档案可以写 "disabled": true 停用某个内置档案
     disabled: bool = False
     note: str = ""
@@ -294,6 +298,7 @@ class DeviceProfile:
             power_off_full_zero=_as_bool(raw.get("power_off_full_zero"), False),
             on_defaults=on_defaults,
             priority=_as_int(raw.get("priority", 0), 0),
+            verified=_as_bool(raw.get("verified"), False),
             disabled=_as_bool(raw.get("disabled"), False),
             note=str(raw.get("note") or ""),
             source=str(raw.get("source") or ""),
@@ -392,6 +397,11 @@ class DeviceProfile:
         无关字段（电源、风速、照明）一起写成 0。
         """
         values = list(read)
+        if not self.verified:
+            # 未在真机验证的档案只能读：即使调用方拿到了字段对象，
+            # 也不能把 APK 推导出来的写数组发给真实设备。
+            _LOGGER.warning("档案 %s 尚未实机验证，拒绝写入", self.id)
+            return []
         result: list[int] = []
         for position, item in enumerate(self.write_map):
             if item is None:
@@ -461,7 +471,9 @@ class DeviceProfile:
         return None
 
     def fields_for(self, platform: str) -> list[ProfileField]:
-        """取某个平台的全部字段."""
+        """取某个平台的全部字段；未验证档案只能暴露 sensor."""
+        if not self.verified and platform != "sensor":
+            return []
         return [item for item in self.fields if item.platform == platform]
 
 

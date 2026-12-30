@@ -1619,6 +1619,11 @@ class VanwardWSClient:
         if getattr(profile, "command", "") != "range_hood":
             _LOGGER.warning("档案 %s 不是烟机档案，整帧已拒绝", getattr(profile, "id", ""))
             return []
+        if not getattr(profile, "verified", False):
+            _LOGGER.warning(
+                "档案 %s 尚未实机验证，烟机整帧已拒绝", getattr(profile, "id", "")
+            )
+            return []
 
         # 从关机态开机：关机时设备常把模式 / 风速回读成 0，严格校验会把
         # 开机帧直接卡死。只在这种情况下用档案 on_defaults 的安全值兜底，
@@ -1715,6 +1720,9 @@ class VanwardWSClient:
 
     async def async_set_range_hood(self, profile=None, **changes: int) -> bool:
         """下发烟机控制帧：先整帧校验，再按「开机改一位 / 关机发全 0」下发."""
+        if profile is None or not getattr(profile, "verified", False):
+            _LOGGER.warning("烟机档案未实机验证，控制指令已拒绝")
+            return False
         if not self._read_status:
             _LOGGER.warning("还没收到烟机状态，控制指令已忽略；等一次状态推送后重试")
             return False
@@ -2021,8 +2029,10 @@ class VanwardAccountSession:
                 err,
             )
             if self._auth_fail_count >= AUTH_MAX_RETRIES:
-                await self._async_notify_auth_failure(err)
+                # 先停连，再发通知 / 拉起 reauth：通知或 reauth 里任何异常
+                # 都不能让重连循环继续拿错误密码每 5 分钟重试一次。
                 self._stop = True
+                await self._async_notify_auth_failure(err)
             raise
         except VanwardError as err:
             _LOGGER.debug("刷新 token 失败，直接用现有 token 连接：%s", err)
@@ -2107,10 +2117,9 @@ class VanwardAccountSession:
             if starter is None:
                 continue
             try:
-                self.hass.async_create_task(starter(self.hass))
-            except TypeError:
-                # 老版本 HA 的 async_start_reauth 不带 hass 参数
-                self.hass.async_create_task(starter())
+                # async_start_reauth 是同步回调，返回 None；不能再塞进
+                # async_create_task，否则 TypeError 会打断后面的停连逻辑。
+                starter(self.hass)
             except Exception:  # noqa: BLE001
                 _LOGGER.debug("启动万和 reauth 失败", exc_info=True)
             return

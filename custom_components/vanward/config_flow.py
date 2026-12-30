@@ -162,9 +162,10 @@ def device_kind(device: dict[str, Any]) -> str:
     for keywords, kind in _KIND_RULES:
         if any(keyword in text for keyword in keywords):
             return kind
-    # 类型为空且看不出别的品类：按热水器处理（老固件常见）
+    # 类型为空且别名 / 型号也看不出品类：不能猜成热水器，否则未知设备
+    # 会拿到 climate 和全套热水器控制。交给调用方按只读设备处理。
     if not str(device.get(CONF_DEVICE_TYPE) or "").strip():
-        return "热水器"
+        return "未知设备"
     return str(device.get(CONF_DEVICE_TYPE) or "").strip() or "其他设备"
 
 
@@ -180,6 +181,15 @@ def _device_label(device: dict[str, Any]) -> str:
     online = "在线" if device.get("online") else "离线"
     tail = str(device.get(CONF_DEVICE_ID) or "")[-6:]
     return f"{alias}｜{device_kind(device)}｜{model}｜{online}｜…{tail}"
+
+
+def _mask_log_text(text: str) -> str:
+    """日志用：把文本里的 11 位手机号统一打码，避免标题泄露完整账号."""
+    return re.sub(
+        r"(?<!\d)1[3-9]\d{9}(?!\d)",
+        lambda match: mask_mobile(match.group(0)),
+        str(text or ""),
+    )
 
 
 def _user_schema(mobile: str = "") -> vol.Schema:
@@ -577,7 +587,13 @@ class ConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                     return self.async_abort(reason="reauth_successful")
         return self.async_show_form(
             step_id="reauth_confirm",
-            data_schema=vol.Schema({vol.Required(CONF_PASSWORD): str}),
+            data_schema=vol.Schema(
+                {
+                    vol.Required(CONF_PASSWORD): TextSelector(
+                        TextSelectorConfig(type=TextSelectorType.PASSWORD)
+                    )
+                }
+            ),
             errors=errors,
             description_placeholders={
                 "mobile": mask_mobile(mobile) or mobile,
@@ -1132,7 +1148,7 @@ class ConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
             _schedule_reload(self.hass, entry.entry_id)
             _LOGGER.info(
                 "设备已追加到账号条目 %s：%s｜%s",
-                entry.title,
+                _mask_log_text(entry.title),
                 label,
                 "本地控制" if mode == CONTROL_MODE_LOCAL else "云端控制",
             )
@@ -1149,7 +1165,7 @@ class ConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
         title = f"万和智能（{self._account.get(CONF_MOBILE, '')}）"
         _LOGGER.info(
             "账号条目创建完成：%s｜%s｜%s｜%s",
-            title,
+            _mask_log_text(title),
             label,
             "本地控制" if mode == CONTROL_MODE_LOCAL else "云端控制",
             f"MQTT {mqtt_data.get(CONF_HOST)}:{mqtt_data.get(CONF_PORT)}"
@@ -1408,7 +1424,7 @@ class VanwardOptionsFlow(config_entries.OptionsFlow):
         self.hass.config_entries.async_update_entry(entry, data=data)
         _LOGGER.info(
             "控制方式已更新：%s｜%s｜%s｜IP %s",
-            entry.title,
+            _mask_log_text(entry.title),
             _entry_label(device),
             "本地控制" if mode == CONTROL_MODE_LOCAL else "云端控制",
             ip or "未填写",

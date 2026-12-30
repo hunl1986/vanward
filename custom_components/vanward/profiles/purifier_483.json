@@ -1,5 +1,6 @@
 {
   "id": "purifier_483",
+  "verified": false,
   "name": "净水器（483 系列）",
   "types": ["净水器", "净水机"],
   "models": ["VRO-S503", "VRO-S603", "VRO-S802", "VWT-S1001", "VWT-S2001", "VRO-E405", "VRO-E502", "VRO-E602"],

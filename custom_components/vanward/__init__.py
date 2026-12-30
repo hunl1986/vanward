@@ -26,6 +26,7 @@ from __future__ import annotations
 import ipaddress
 import json
 import logging
+import re
 from functools import partial
 from typing import Any
 
@@ -73,11 +74,21 @@ from .const import (
     TOPIC_SWITCH_42,
     TOPIC_TEMP_CMD,
     UDP_PORT,
+    mask_mobile,
     mqtt_tail,
     mqtt_topics,
 )
 
 _LOGGER = logging.getLogger(__name__)
+
+
+def _mask_title(title: str) -> str:
+    """日志用：条目标题里的手机号打码，避免完整账号落到日志."""
+    return re.sub(
+        r"(?<!\d)1[3-9]\d{9}(?!\d)",
+        lambda match: mask_mobile(match.group(0)),
+        str(title or ""),
+    )
 
 
 def _is_lan_ip(value: str) -> bool:
@@ -233,10 +244,9 @@ def build_device_info(entry_data: dict[str, Any]) -> dict[str, Any]:
     device_type = str(entry_data.get(CONF_DEVICE_TYPE) or "").strip()
     model = str(entry_data.get(CONF_MODEL) or "").strip()
     info: dict[str, Any] = {
-        # 同时带上 ("mqtt", device_id)：MQTT 自动发现的设备标识会被 HA
-        # 归一成 ("mqtt", id)，这样 MQTT 温控实体和集成实体合并到同一张设备卡，
-        # 不会在设备列表里出现两个同名设备。
-        "identifiers": {(DOMAIN, device_id), ("mqtt", device_id)},
+        # 只占用本集成的 domain。MQTT 自动发现的设备由 MQTT 集成单独管理，
+        # 不能把 ("mqtt", device_id) 塞进来抢它的设备命名空间。
+        "identifiers": {(DOMAIN, device_id)},
         "name": device_display_name(entry_data),
         "manufacturer": "Vanward 万和",
         # 型号一栏带上设备类型，HA 里能直接看出是热水器还是抽油烟机
@@ -662,13 +672,13 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     for item in devices:
         device_id = str(item.get(CONF_DEVICE_ID) or "")
         if device_id in seen_ids:
-            _LOGGER.warning("账号条目 %s 里设备 %s 重复，已跳过重复项", entry.title, device_id)
+            _LOGGER.warning("账号条目 %s 里设备 %s 重复，已跳过重复项", _mask_title(entry.title), device_id)
             continue
         seen_ids.add(device_id)
         deduped.append(item)
     devices = deduped
     if not devices:
-        _LOGGER.error("配置条目里没有设备，无法启动：%s", entry.title)
+        _LOGGER.error("配置条目里没有设备，无法启动：%s", _mask_title(entry.title))
         return False
 
     account = account_data(entry.data)
@@ -822,7 +832,7 @@ async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     else:
         # 平台没卸干净时保留连接，避免实体还挂着一半但 ws 已被关掉；
         # HA 会把这次卸载判为失败，不会把条目从已加载列表里移除。
-        _LOGGER.warning("万和条目平台卸载失败，本次保留云端 / 本地 / MQTT 资源：%s", entry.title)
+        _LOGGER.warning("万和条目平台卸载失败，本次保留云端 / 本地 / MQTT 资源：%s", _mask_title(entry.title))
 
     return unload_ok
 
